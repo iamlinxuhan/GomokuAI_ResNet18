@@ -21,6 +21,7 @@ v2.0 优化要点：
 import time
 import random
 import math
+import logging
 from collections import OrderedDict
 from typing import Tuple, List, Optional, Dict
 
@@ -29,6 +30,15 @@ import torch
 import torch.nn.functional as F
 
 from game import GomokuGame, BOARD_SIZE, EMPTY, BLACK, WHITE
+from traditional_difficulty import (
+    MIN_LEVEL,
+    MAX_LEVEL,
+    clamp_level,
+    profile_for_level,
+    profile_summary,
+)
+
+logger = logging.getLogger(__name__)
 
 # ==================== 方向定义 ====================
 DIRS = [(1, 0), (0, 1), (1, 1), (1, -1)]
@@ -770,9 +780,12 @@ def _reset_gpu_eval(device: torch.device = None):
 # TraditionalAI v2.0 — 全面优化版
 # ============================================================================
 
-class TraditionalAI:
+class _LegacyTraditionalAI:
     """
     传统五子棋 AI v2.0（PyTorch GPU 加速 + 迭代加深）
+
+    说明：这是旧版纯 Python 引擎，保留作为 C++ 引擎不可用时的兜底实现。
+    对外请使用文件末尾的 ``TraditionalAI``（优先走 C++ 引擎）。
 
     核心改进：
       1. 迭代加深搜索：有限时间内自动选择可达的最大深度
@@ -1496,6 +1509,207 @@ class TraditionalAI:
                     return (r, c)
 
         return None
+
+
+# ============================================================================
+# TraditionalAI（C++ 核心引擎 + Python 兜底）
+# ============================================================================
+
+def _normalize_engine_config(engine_config: Optional[dict],
+                             search_depth: int,
+                             max_time_ms: int) -> dict:
+    """把外部传入的难度配置补全为 C++ 引擎可用的完整字典。"""
+    if engine_config is None:
+        cfg = profile_for_level(clamp_level(search_depth))
+        # 构造函数里的 max_time_ms 是每步时间上限：不能超过它
+        cfg["time_limit"] = max(0.01, min(cfg["time_limit"],
+                                          max(0.001, max_time_ms / 1000.0)))
+        return cfg
+
+    cfg = dict(engine_config)
+    depth = clamp_level(int(cfg.get("max_depth", search_depth)))
+    base = profile_for_level(depth)
+    base.update({k: v for k, v in cfg.items() if v is not None or k == "bias"})
+    base["max_depth"] = depth
+    base["level"] = int(base.get("level", depth))
+    base["time_limit"] = max(0.01, float(base.get("time_limit", 1.0)))
+    base["vcf_budget"] = max(0.0, float(base.get("vcf_budget", 0.0)))
+    base["qply"] = max(0, int(base.get("qply", 0)))
+    base["enhance"] = bool(base.get("enhance", False))
+    return base
+
+
+class TraditionalAI:
+    """传统 AI 门面 —— 核心搜索交由 C++ 引擎 ``gomoku_engine_15``。
+
+    接口与原 Python 版保持兼容：
+      * ``get_best_move(game)``
+      * ``set_depth(depth)`` / ``set_timeout(ms)``
+      * ``get_stats()``
+      * 新增 ``configure(engine_config)`` / ``new_game()`` / ``backend``
+
+    难度参数（''max_depth'' / ''time_limit'' / ''vcf_budget'' / ''qply'' /
+    ''enhance'' / ''bias''）随每次请求下发给 C++ 引擎，因此可以在训练过程中
+    动态切换难度而不重启进程。
+
+    如果 C++ 可执行文件不存在或调用失败，会自动降级到旧版 Python 引擎，
+    保证训练 / 对弈不会中断。
+    """
+
+    def __init__(self, search_depth: int = 4, max_time_ms: int = 15000,
+                 training_mode: bool = False,
+                 engine_config: Optional[dict] = None):
+        self.training_mode = training_mode
+        self.max_time_ms = max_time_ms
+        self._engine_config = _normalize_engine_config(
+            engine_config, search_depth, max_time_ms)
+        self.search_depth = int(self._engine_config["max_depth"])
+
+        self.nodes_evaluated = 0
+        self._last_time = 0.0
+        self._completed_depth = 0
+        self._last_info: dict = {}
+        self._cpp_engine = None
+        self._legacy: Optional[_LegacyTraditionalAI] = None
+        self._cpp_failures = 0
+        self._backend = "python"
+
+        try:
+            from cpp_engine_client import get_shared_engine
+            self._cpp_engine = get_shared_engine()
+            self._backend = "cpp"
+        except Exception as exc:
+            logger.warning("C++ 传统AI引擎不可用，降级到 Python 引擎: %s", exc)
+            self._ensure_legacy()
+
+    # ---- 配置接口 ----
+
+    @property
+    def backend(self) -> str:
+        return self._backend if self._cpp_engine is not None else "python"
+
+    @property
+    def engine_config(self) -> dict:
+        return dict(self._engine_config)
+
+    def configure(self, engine_config: dict) -> None:
+        """动态更新难度配置（下一次 get_best_move 生效）。"""
+        cfg = _normalize_engine_config(engine_config, self.search_depth,
+                                       self.max_time_ms)
+        self._engine_config = cfg
+        self.search_depth = int(cfg["max_depth"])
+        if self._legacy is not None:
+            self._legacy.set_depth(self.search_depth)
+
+    def set_depth(self, depth: int):
+        """设置搜索深度（同时把其它参数切到对应等级）。"""
+        cfg = profile_for_level(clamp_level(depth))
+        cfg["time_limit"] = max(0.01, min(cfg["time_limit"],
+                                          max(0.001, self.max_time_ms / 1000.0)))
+        self.configure(cfg)
+
+    def set_timeout(self, timeout_ms: int):
+        """设置每步最大搜索时间（毫秒）。"""
+        self.max_time_ms = max(100, int(timeout_ms))
+        self._engine_config["time_limit"] = max(
+            0.01, min(self._engine_config.get("time_limit", 1.0),
+                      self.max_time_ms / 1000.0))
+        if self._legacy is not None:
+            self._legacy.set_timeout(timeout_ms)
+
+    def new_game(self):
+        """通知引擎开始新的一局（清空跨局面搜索状态）。"""
+        if self._cpp_engine is not None:
+            try:
+                self._cpp_engine.reset()
+            except Exception:
+                pass
+
+    # ---- 兜底 ----
+
+    def _ensure_legacy(self) -> _LegacyTraditionalAI:
+        if self._legacy is None:
+            self._legacy = _LegacyTraditionalAI(
+                search_depth=max(1, min(16, self.search_depth)),
+                max_time_ms=self.max_time_ms,
+                training_mode=self.training_mode,
+            )
+            self._legacy.set_depth(max(1, min(16, self.search_depth)))
+        return self._legacy
+
+    # ---- 搜索 ----
+
+    def get_best_move(self, game: GomokuGame) -> Optional[Tuple[int, int]]:
+        """获取最佳落子。优先 C++ 引擎，失败/不可用时自动降级 Python 引擎。"""
+        if game.game_over:
+            return None
+
+        t0 = time.perf_counter()
+
+        if self._cpp_engine is not None:
+            try:
+                board_np = _to_internal(game.board)
+                ai_player = _player_to_internal(game.current_player)
+                res = self._cpp_engine.compute(
+                    board_np, ai_player, self._engine_config)
+                move = res.get("move")
+                if move is None:
+                    raise RuntimeError(res.get("error", "没有返回合法着法"))
+                r, c = int(move[0]), int(move[1])
+                if not (0 <= r < BOARD_SIZE and 0 <= c < BOARD_SIZE) or \
+                        game.board[r, c] != EMPTY:
+                    raise RuntimeError(f"返回了非法坐标 {(r, c)}")
+                self._last_info = res
+                self._completed_depth = int(res.get("actual_depth", 0))
+                self.nodes_evaluated += int(res.get("nodes", 0))
+                self._last_time = time.perf_counter() - t0
+                self._backend = "cpp"
+                self._cpp_failures = 0
+                return (r, c)
+            except Exception as exc:
+                self._cpp_failures += 1
+                if self._cpp_failures == 1 or self._cpp_failures >= 3:
+                    logger.warning("C++ 传统AI引擎调用失败（第%d次），%s",
+                                   self._cpp_failures,
+                                   "降级到 Python 引擎" if self._cpp_failures >= 3
+                                   else "本次降级")
+                if self._cpp_failures >= 3:
+                    self._cpp_engine = None
+                # 本次直接用 Python 引擎兜底
+                legacy = self._ensure_legacy()
+                move = legacy.get_best_move(game)
+                self._last_time = legacy._last_time
+                self.nodes_evaluated += legacy.nodes_evaluated
+                self._completed_depth = legacy._completed_depth
+                self._backend = "python"
+                return move
+
+        legacy = self._ensure_legacy()
+        move = legacy.get_best_move(game)
+        self._last_time = legacy._last_time
+        self.nodes_evaluated += legacy.nodes_evaluated
+        self._completed_depth = legacy._completed_depth
+        self._backend = "python"
+        return move
+
+    def get_stats(self) -> dict:
+        info = self._last_info or {}
+        return {
+            'depth': self.search_depth,
+            'completed_depth': self._completed_depth,
+            'time': round(self._last_time, 3),
+            'total_evals': self.nodes_evaluated,
+            'device': 'C++' if self.backend == 'cpp' else 'Python',
+            'gpu': False,
+            'tt_hit_rate': '-',
+            'tt_size': 0,
+            'backend': self.backend,
+            'level': self._engine_config.get('level', self.search_depth),
+            'score': info.get('score'),
+            'nodes': info.get('nodes', 0),
+            'reason': info.get('reason', ''),
+            'config': dict(self._engine_config),
+        }
 
 
 # ============================================================================

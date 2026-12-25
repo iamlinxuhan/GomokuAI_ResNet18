@@ -38,6 +38,14 @@ from game import GomokuGame, BOARD_SIZE, BLACK, WHITE, EMPTY
 from network import GomokuNet
 from mcts import MCTS, get_best_move_from_probs
 from traditional_ai import TraditionalAI
+from traditional_difficulty import (
+    DEFAULT_TARGET_WIN_RATE,
+    MIN_LEVEL,
+    MAX_LEVEL,
+    clamp_level,
+    profile_for_level,
+    profile_summary,
+)
 
 # 项目根目录
 PROJECT_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -414,31 +422,36 @@ class SelfPlayWorker:
 # ============================================================================
 
 class TraditionalOpponentWorker:
-    """传统AI对抗数据生成器 v2.0 — 训练模式使用CPU快速搜索"""
+    """传统AI对抗数据生成器 — 使用 C++ 搜索引擎，支持动态难度配置"""
 
     def __init__(self, model: GomokuNet, trad_depth: int = 1,
-                 mcts_simulations: int = 50, device: torch.device = None):
+                 mcts_simulations: int = 50, device: torch.device = None,
+                 engine_config: Optional[dict] = None):
         """
         Args:
             model: 神经网络模型
-            trad_depth: 传统AI搜索深度（训练时深度2即可，省10倍时间）
+            trad_depth: 传统AI搜索深度（未提供 engine_config 时用于生成默认配置）
             mcts_simulations: MCTS 模拟次数
             device: 计算设备
+            engine_config: 完整难度配置（max_depth/time_limit/vcf_budget/qply/enhance）
         """
         self.model = model
-        self.trad_depth = trad_depth
         self.mcts_simulations = mcts_simulations
         self.device = device or torch.device('cpu')
 
-        # 训练模式：纯CPU快速搜索 + 低深度
-        # 数据生成不需要最强棋力，深度2就够提供有用训练信号
+        if engine_config is None:
+            engine_config = profile_for_level(clamp_level(trad_depth))
+        self.engine_config = dict(engine_config)
+        self.trad_depth = int(self.engine_config.get('max_depth', trad_depth))
+
         self.trad_ai = TraditionalAI(
-            search_depth=trad_depth,
-            training_mode=True,      # 关键：使用CPU训练模式，避免GPU同步
-            max_time_ms=30000,       # 训练模式用不到超时，设大即可
+            search_depth=self.trad_depth,
+            training_mode=True,
+            max_time_ms=30000,
+            engine_config=self.engine_config,
         )
-        logger.info(f"TraditionalOpponentWorker: depth={trad_depth}, "
-                    f"MCTS={mcts_simulations}, training_mode=True")
+        logger.info(f"TraditionalOpponentWorker: {profile_summary(self.engine_config)}, "
+                    f"引擎={self.trad_ai.backend}, MCTS={mcts_simulations}")
 
     def play_game(self, nn_as_black: bool = False) -> List[Tuple[np.ndarray, np.ndarray, float, str]]:
         """
@@ -507,92 +520,174 @@ class TraditionalOpponentWorker:
 # ============================================================================
 
 class AutoDifficultyAdjuster:
-    """传统AI难度自动调控器 v2.0 — 更平滑的阶梯式调整"""
+    """传统AI动态难度调控器（C++ 引擎版）
+
+    目标：让神经网络 vs 传统AI 的胜率稳定在 ``target_win_rate``（默认 40%）
+    左右。
+
+    调整规则（每 ``games_per_adjust`` 局、且窗口样本足够时判断一次）：
+      * 胜率 < 目标（40%）→ 立即降低一个难度等级（削减层数、静止搜索、VCF），
+        直到最低等级 ``MIN_LEVEL``（1 层 · 极简）为止；到达最低值后保持不动。
+      * 胜率 > 目标 + ``upper_margin`` → 连续两次确认后提高一个等级。
+      * 介于两者之间 → 保持当前等级（滞回带，避免震荡）。
+
+    难度等级就是搜索层数（1..16），每级的完整参数见
+    ``traditional_difficulty.profile_for_level``。
+    """
 
     def __init__(self,
-                 initial_depth: int = 4,
+                 initial_depth: int = 1,
                  depth_range: Tuple[int, int] = (1, 8),
                  games_per_adjust: int = 10,
-                 target_win_rate: float = 0.20,
-                 win_rate_window: int = 100):
-        self.current_depth = initial_depth
-        self.depth_range = depth_range
-        self.games_per_adjust = games_per_adjust
-        self.target_win_rate = target_win_rate
-        self.win_rate_window = win_rate_window
+                 target_win_rate: float = DEFAULT_TARGET_WIN_RATE,
+                 win_rate_window: int = 100,
+                 upper_margin: float = 0.08,
+                 min_samples: int = 20):
+        lo = max(MIN_LEVEL, min(MAX_LEVEL, int(depth_range[0])))
+        hi = max(lo, min(MAX_LEVEL, int(depth_range[1])))
+        self.min_level = lo
+        self.max_level = hi
+        self.depth_range = (lo, hi)
+        self.current_level = max(lo, min(hi, int(initial_depth)))
+        self.current_depth = self.current_level  # 兼容旧字段名
+        self.games_per_adjust = max(1, int(games_per_adjust))
+        self.target_win_rate = float(target_win_rate)
+        self.win_rate_window = max(10, int(win_rate_window))
+        self.upper_margin = max(0.0, float(upper_margin))
+        self.min_samples = max(10, min(self.win_rate_window, int(min_samples)))
 
-        self.recent_results: deque = deque(maxlen=win_rate_window)
+        self.recent_results: deque = deque(maxlen=self.win_rate_window)
         self.games_since_adjust = 0
         self.adjust_history: List[Dict] = []
 
-        # v2.0: 平滑调整计数（防止频繁震荡）
-        self._consecutive_over = 0   # 连续超过上限次数
-        self._consecutive_under = 0  # 连续低于下限次数
+        # 上调需要连续确认，下调立即执行
+        self._consecutive_over = 0
+        self._consecutive_under = 0
+        self._floor_warned = False
+
+    def _set_level(self, level: int):
+        self.current_level = max(self.min_level, min(self.max_level, int(level)))
+        self.current_depth = self.current_level
 
     def record_result(self, nn_won: bool):
         self.recent_results.append(1 if nn_won else 0)
         self.games_since_adjust += 1
 
     def should_adjust(self) -> bool:
-        return self.games_since_adjust >= self.games_per_adjust
+        return (self.games_since_adjust >= self.games_per_adjust
+                and len(self.recent_results) >= self.min_samples)
 
     def get_win_rate(self) -> float:
         if len(self.recent_results) < 10:
             return 0.5
         return sum(self.recent_results) / len(self.recent_results)
 
+    def get_engine_config(self) -> Dict[str, Any]:
+        """当前等级对应的 C++ 搜索配置。"""
+        return profile_for_level(self.current_level)
+
+    # 兼容别名
+    get_profile = get_engine_config
+
     def adjust(self) -> Dict[str, Any]:
-        """
-        执行难度调整（v2.0 平滑策略）。
-        需要连续多次触发才调深/调浅，防止震荡。
-        """
+        """按当前窗口胜率调整难度等级。"""
         if not self.should_adjust():
-            return {'adjusted': False}
+            return {
+                'adjusted': False,
+                'old_depth': self.current_depth,
+                'new_depth': self.current_depth,
+                'old_level': self.current_level,
+                'new_level': self.current_level,
+            }
 
         win_rate = self.get_win_rate()
+        old_level = self.current_level
         old_depth = self.current_depth
         adjusted = False
 
-        upper = self.target_win_rate + 0.05  # 0.25
-        lower = self.target_win_rate - 0.05  # 0.15
-
-        # 平滑计数逻辑
-        if win_rate > upper:
+        if win_rate < self.target_win_rate:
+            # 低于目标：立即降低智能度
+            self._consecutive_over = 0
+            self._consecutive_under = 0
+            if self.current_level > self.min_level:
+                self._set_level(self.current_level - 1)
+                adjusted = True
+                self._floor_warned = False
+            elif not self._floor_warned:
+                self._floor_warned = True
+                logger.info(
+                    f"自动难度: 胜率 {win_rate:.2%} 低于目标 "
+                    f"{self.target_win_rate:.0%}，但已到最低难度 "
+                    f"L{self.current_level}（{self.current_depth}层），无法继续降低")
+            else:
+                self._consecutive_under += 1
+        elif win_rate > self.target_win_rate + self.upper_margin:
+            self._floor_warned = False
             self._consecutive_over += 1
             self._consecutive_under = 0
-        elif win_rate < lower:
-            self._consecutive_under += 1
-            self._consecutive_over = 0
+            if self._consecutive_over >= 2 and self.current_level < self.max_level:
+                self._set_level(self.current_level + 1)
+                adjusted = True
+                self._consecutive_over = 0
         else:
+            # 处在目标附近的滞回带内：保持
             self._consecutive_over = 0
             self._consecutive_under = 0
+            self._floor_warned = False
 
-        # 需要连续 3 次触发才调整
-        if self._consecutive_over >= 3 and self.current_depth < self.depth_range[1]:
-            self.current_depth = min(self.depth_range[1], self.current_depth + 1)
-            adjusted = True
-            self._consecutive_over = 0
-        elif self._consecutive_under >= 3 and self.current_depth > self.depth_range[0]:
-            self.current_depth = max(self.depth_range[0], self.current_depth - 1)
-            adjusted = True
-            self._consecutive_under = 0
-
+        profile = self.get_engine_config()
         info = {
             'adjusted': adjusted,
             'old_depth': old_depth,
             'new_depth': self.current_depth,
+            'old_level': old_level,
+            'new_level': self.current_level,
             'win_rate': win_rate,
             'games_in_window': len(self.recent_results),
+            'profile': profile,
         }
 
         self.adjust_history.append(info)
         self.games_since_adjust = 0
 
         if adjusted:
-            logger.info(f"自动难度: 深度 {old_depth} → {self.current_depth} "
-                        f"(胜率={win_rate:.2%})")
+            direction = "提升" if self.current_level > old_level else "降低"
+            logger.info(
+                f"自动难度: {direction} L{old_level}({old_depth}层) → "
+                f"L{self.current_level}({self.current_depth}层) | "
+                f"胜率={win_rate:.2%} | {profile_summary(profile)}")
 
         return info
+
+    # ---- 状态持久化 ----
+
+    def state_dict(self) -> Dict[str, Any]:
+        return {
+            'current_level': self.current_level,
+            'recent_results': [int(x) for x in self.recent_results],
+            'games_since_adjust': self.games_since_adjust,
+            'consecutive_over': self._consecutive_over,
+            'consecutive_under': self._consecutive_under,
+            'floor_warned': self._floor_warned,
+        }
+
+    def load_state_dict(self, state: Dict[str, Any]) -> None:
+        if not state:
+            return
+        try:
+            self._set_level(int(state.get('current_level',
+                                           state.get('current_depth',
+                                                     self.current_level))))
+            results = state.get('recent_results') or []
+            self.recent_results = deque(
+                [int(x) for x in results][-self.win_rate_window:],
+                maxlen=self.win_rate_window)
+            self.games_since_adjust = int(state.get('games_since_adjust', 0))
+            self._consecutive_over = int(state.get('consecutive_over', 0))
+            self._consecutive_under = int(state.get('consecutive_under', 0))
+            self._floor_warned = bool(state.get('floor_warned', False))
+        except Exception as exc:
+            logger.warning(f"难度调控器状态加载失败，忽略: {exc}")
 
 
 # ============================================================================
@@ -1001,16 +1096,22 @@ class Trainer:
         # ── 训练模式 ──
         self.modes = train_cfg.get('modes', ['self'])
 
-        # ── 传统AI相关 ──
+        # ── 传统AI相关（C++ 引擎 + 动态难度） ──
         trad_cfg = train_cfg.get('traditional', {})
-        self.trad_depth = trad_cfg.get('initial_depth', 4)
+        self.trad_depth = trad_cfg.get('initial_depth', 1)
         self.adjuster = AutoDifficultyAdjuster(
             initial_depth=self.trad_depth,
             depth_range=tuple(trad_cfg.get('depth_range', [1, 8])),
-            games_per_adjust=trad_cfg.get('games_per_adjust', 5),  # 每5局就检查胜率调深度
-            target_win_rate=trad_cfg.get('target_win_rate', 0.20),
+            games_per_adjust=trad_cfg.get('games_per_adjust', 10),
+            target_win_rate=trad_cfg.get('target_win_rate',
+                                         DEFAULT_TARGET_WIN_RATE),
             win_rate_window=trad_cfg.get('win_rate_window', 100),
+            upper_margin=trad_cfg.get('upper_margin', 0.08),
+            min_samples=trad_cfg.get('min_samples', 20),
         )
+        logger.info(f"传统AI动态难度: 初始 {profile_summary(self.adjuster.get_engine_config())}, "
+                    f"目标胜率={self.adjuster.target_win_rate:.0%}, "
+                    f"等级范围=L{self.adjuster.min_level}~L{self.adjuster.max_level}")
 
         # ── ELO系统 ──
         self.elo_system = ELOSystem()
@@ -1095,6 +1196,10 @@ class Trainer:
                     self.optimizer.load_state_dict(state['optimizer_state_dict'])
                 # 注意：auto_params 不从旧状态恢复——用户通过GUI滑条设置的初始值优先
                 # 自动调参控制器会在训练过程中根据最新情况重新调整参数
+                if state.get('trad_adjuster'):
+                    self.adjuster.load_state_dict(state['trad_adjuster'])
+                    logger.info(f"恢复传统AI难度: "
+                                f"{profile_summary(self.adjuster.get_engine_config())}")
                 logger.info(f"加载训练状态: step={self.global_step}")
                 self.total_games_self = state.get('total_games_self', 0)
                 self.total_games_trad = state.get('total_games_trad', 0)
@@ -1145,6 +1250,7 @@ class Trainer:
                 },
                 'elo_current': self.elo_system.get_elo('current'),
                 'elo_best': self.elo_system.get_elo('best'),
+                'trad_adjuster': self.adjuster.state_dict(),
             }, state_tmp)
             os.replace(state_tmp, state_path)
         except Exception:
@@ -1179,19 +1285,22 @@ class Trainer:
             self.total_games_self += 1
 
     def _generate_traditional_data(self, num_games: int = 1):
-        """生成传统AI对抗数据（v2.0: 训练模式，CPU快速搜索 + 低深度）"""
-        # 从低深度低MCTS起步，自动调参逐步增加
-        train_trad_depth = min(self.trad_depth, max(1, self.adjuster.current_depth))
+        """生成传统AI对抗数据（C++ 引擎，按动态难度配置搜索）"""
+        engine_cfg = self.adjuster.get_engine_config()
         train_mcts = min(50, self.num_mcts_simulations)
         worker = TraditionalOpponentWorker(
             model=self.model,
-            trad_depth=train_trad_depth,
+            trad_depth=engine_cfg['max_depth'],
             mcts_simulations=train_mcts,
-            device=self.device
+            device=self.device,
+            engine_config=engine_cfg,
         )
         for i in range(num_games):
             if not self.running or self.paused:
                 break
+            # 每局开始前清掉引擎的跨局面搜索状态
+            if hasattr(worker.trad_ai, 'new_game'):
+                worker.trad_ai.new_game()
             # 传统AI始终执黑先手（走天元），引导神经网络学习中盘应对
             data = worker.play_game(nn_as_black=False)
             self.replay_buffer.add_batch(data)
@@ -1386,34 +1495,30 @@ class Trainer:
 
     def _auto_evaluate_vs_traditional(self, num_games: int = 100) -> Dict[str, Any]:
         """
-        自动评估神经网络 vs 传统AI（v2.0 GPU 加速版）。
+        自动评估神经网络 vs 传统AI（C++ 引擎，使用当前动态难度配置）。
         """
-        logger.info(f"开始自动评估: NN vs 传统AI (深度={self.adjuster.current_depth}), "
-                    f"共{num_games}局")
+        engine_cfg = self.adjuster.get_engine_config()
+        logger.info(f"开始自动评估: NN vs 传统AI "
+                    f"({profile_summary(engine_cfg)}), 共{num_games}局")
 
         nn_wins = 0
         trad_wins = 0
         draws = 0
         total_time = 0.0
 
+        worker = TraditionalOpponentWorker(
+            model=self.model,
+            trad_depth=engine_cfg['max_depth'],
+            mcts_simulations=min(200, self.num_mcts_simulations),
+            device=self.device,
+            engine_config=engine_cfg,
+        )
+
         for i in range(num_games):
             # 评估时传统AI执黑先手
             nn_as_black = False
-
-            # 评估时：传统AI使用GPU全力搜索（不开启training_mode）
-            eval_trad_ai = TraditionalAI(
-                search_depth=self.adjuster.current_depth,
-                training_mode=False,  # 评估模式：使用GPU全力搜索
-                max_time_ms=30000,
-            )
-            worker = TraditionalOpponentWorker(
-                model=self.model,
-                trad_depth=self.adjuster.current_depth,
-                mcts_simulations=min(200, self.num_mcts_simulations),
-                device=self.device
-            )
-            # 覆盖为不使用训练模式的传统AI
-            worker.trad_ai = eval_trad_ai
+            if hasattr(worker.trad_ai, 'new_game'):
+                worker.trad_ai.new_game()
 
             t0 = time.time()
             game_data = worker.play_game(nn_as_black=nn_as_black)
@@ -1443,6 +1548,7 @@ class Trainer:
         avg_time = total_time / num_games if num_games > 0 else 0
 
         adjust_info = self.adjuster.adjust()
+        new_profile = self.adjuster.get_engine_config()
 
         result = {
             'nn_wins': nn_wins,
@@ -1453,13 +1559,17 @@ class Trainer:
             'avg_time_per_game': round(avg_time, 3),
             'trad_depth_before': adjust_info.get('old_depth', self.adjuster.current_depth),
             'trad_depth_after': adjust_info.get('new_depth', self.adjuster.current_depth),
+            'trad_level_before': adjust_info.get('old_level', self.adjuster.current_level),
+            'trad_level_after': adjust_info.get('new_level', self.adjuster.current_level),
             'depth_adjusted': adjust_info.get('adjusted', False),
+            'trad_profile': new_profile,
         }
 
         logger.info(f"自动评估完成: NN胜率={nn_win_rate:.2%} "
                     f"({nn_wins}W/{trad_wins}L/{draws}D) | "
-                    f"传统AI深度: {result['trad_depth_before']}→{result['trad_depth_after']} | "
-                    f"平均耗时: {avg_time:.2f}s/局")
+                    f"传统AI: L{result['trad_level_before']}({result['trad_depth_before']}层)"
+                    f"→L{result['trad_level_after']}({result['trad_depth_after']}层) "
+                    f"| 平均耗时: {avg_time:.2f}s/局")
 
         return result
 
@@ -1553,7 +1663,7 @@ class Trainer:
                         f"噪声={ap_summary['dirichlet_epsilon']:.3f} | "
                         f"PUCT={ap_summary['c_puct']:.2f} | "
                         f"局/轮={ap_summary['games_per_iteration']} | "
-                        f"传统AI深度={self.adjuster.current_depth}"
+                        f"传统AI={profile_summary(self.adjuster.get_engine_config())}"
                     )
 
                 # ── 定期评估 ──
@@ -1808,6 +1918,9 @@ class Trainer:
             'recent_wins': recent_wins,
             'recent_win_rate': recent_win_rate,
             'trad_depth': self.adjuster.current_depth,
+            'trad_level': self.adjuster.current_level,
+            'trad_profile': self.adjuster.get_engine_config(),
+            'trad_target_win_rate': self.adjuster.target_win_rate,
             'trad_win_rate': self.adjuster.get_win_rate(),
             'elo_current': self.elo_system.get_elo('current'),
             'elo_best': self.elo_system.get_elo('best'),

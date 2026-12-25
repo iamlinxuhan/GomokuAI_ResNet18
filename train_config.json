@@ -1,7 +1,10 @@
 {
   "_comment": "五子棋AI训练配置文件 v2.0 - 硬件自适应。留空字段由 hardware_auto_config 自动填充",
   "training": {
-    "modes": ["self", "trad"],
+    "modes": [
+      "self",
+      "trad"
+    ],
     "learning_rate": 0.02,
     "batch_size": 64,
     "num_mcts_simulations": 50,
@@ -20,11 +23,16 @@
     },
     "traditional": {
       "initial_depth": 1,
-      "depth_range": [1, 8],
+      "depth_range": [
+        1,
+        8
+      ],
       "games_per_adjust": 10,
-      "target_win_rate": 0.20,
+      "target_win_rate": 0.4,
       "win_rate_window": 100,
-      "adjust_step": 1
+      "adjust_step": 1,
+      "upper_margin": 0.08,
+      "min_samples": 20
     },
     "human": {
       "enabled": false,

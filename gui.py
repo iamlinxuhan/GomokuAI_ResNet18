@@ -28,11 +28,17 @@ from PyQt6.QtWidgets import (
 from PyQt6.QtGui import (
     QPainter, QPen, QBrush, QColor, QFont, QMouseEvent,
     QPaintEvent, QAction, QIcon, QPalette, QLinearGradient,
-    QRadialGradient, QPixmap,
+    QRadialGradient, QPixmap, QImage, QPainterPath,
 )
 from PyQt6.QtCore import (
-    Qt, QTimer, QThread, pyqtSignal, QRect, QPoint, QPointF, QSize,
+    Qt, QTimer, QThread, pyqtSignal, QRect, QRectF, QPoint, QPointF, QSize,
     QEvent, QObject,
+)
+import gui_theme
+from gui_theme import (
+    PALETTE,
+    WOOD_DARK, WOOD, WOOD_LITE, WOOD_EDGE, GRID_COLOR, STAR_COLOR, COORD_COLOR,
+    apply_theme,
 )
 
 # matplotlib 图表嵌入
@@ -74,11 +80,70 @@ PROJECT_DIR = os.path.dirname(os.path.abspath(__file__))
 
 
 # ============================================================================
+# 棋盘木纹纹理（全进程缓存一次）
+# ============================================================================
+
+_WOOD_TEXTURE: Optional[QPixmap] = None
+
+
+def _hex_rgb(hexstr: str) -> tuple:
+    h = hexstr.lstrip('#')
+    return tuple(int(h[i:i + 2], 16) for i in (0, 2, 4))
+
+
+def _box_blur(a: np.ndarray, r: int) -> np.ndarray:
+    """分离式盒式模糊，用于生成柔和的木纹噪点。"""
+    k = 2 * r + 1
+    for axis in (0, 1):
+        pad = [(0, 0), (0, 0)]
+        pad[axis] = (r, r)
+        p = np.pad(a, pad, mode='edge')
+        c = np.cumsum(p, axis=axis)
+        zero_shape = list(c.shape)
+        zero_shape[axis] = 1
+        c = np.concatenate([np.zeros(zero_shape, dtype=c.dtype), c], axis=axis)
+        n = a.shape[axis]
+        hi = [slice(None)] * 2
+        lo = [slice(None)] * 2
+        hi[axis] = slice(k, k + n)
+        lo[axis] = slice(0, n)
+        a = (c[tuple(hi)] - c[tuple(lo)]) / k
+    return a
+
+
+def _build_wood_texture() -> QPixmap:
+    """程序化木纹：竖向弯曲纹理 + 细纹 + 柔和噪点 + 左上光源渐变。"""
+    n = 512
+    rng = np.random.default_rng(20240607)
+    yy, xx = np.mgrid[0:n, 0:n].astype(np.float32)
+    warp = 14.0 * np.sin(xx / 95.0) + 7.0 * np.sin(xx / 31.0 + 1.7)
+    grain = np.sin((yy + warp) / 6.5) ** 2 * 0.55
+    fine = np.sin((yy + warp) / 2.1) * 0.16
+    noise = _box_blur(rng.normal(0, 1, (n, n)).astype(np.float32), 8) * 0.10
+    tex = np.clip(0.5 + 0.5 * (grain + fine + noise), 0.0, 1.0)
+    lum = ((n - 1 - xx) + (n - 1 - yy)) / (2.0 * (n - 1))
+    t = np.clip(0.45 * lum + 0.55 * tex, 0.0, 1.0)[..., None]
+    dark = np.array(_hex_rgb(WOOD_DARK), np.float32)
+    lite = np.array(_hex_rgb(WOOD_LITE), np.float32)
+    rgb = (dark * (1.0 - t) + lite * t).astype(np.uint8)
+    img = QImage(rgb.tobytes(), n, n, 3 * n,
+                 QImage.Format.Format_RGB888).copy()
+    return QPixmap.fromImage(img)
+
+
+def _wood_texture() -> QPixmap:
+    global _WOOD_TEXTURE
+    if _WOOD_TEXTURE is None:
+        _WOOD_TEXTURE = _build_wood_texture()
+    return _WOOD_TEXTURE
+
+
+# ============================================================================
 # 棋盘绘制组件
 # ============================================================================
 
 class BoardWidget(QWidget):
-    """棋盘绘制组件"""
+    """棋盘绘制组件 — 木纹棋盘 + 立体棋子 + 悬停虚影 + 最后一手标记"""
 
     move_made = pyqtSignal(int, int)  # (row, col)
     game_state_changed = pyqtSignal()
@@ -87,12 +152,19 @@ class BoardWidget(QWidget):
         super().__init__(parent)
         self.game = GomokuGame()
         self.setMinimumSize(560, 560)
-        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding,
+                           QSizePolicy.Policy.Expanding)
+        self.setMouseTracking(True)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+
+        # 几何参数（在 paintEvent 中按控件实际尺寸动态计算）
+        self.board_margin = 34.0
+        self.cell_size = 35.0
+        self.stone_radius = 15.0
+        self._gx0 = 0.0
+        self._gy0 = 0.0
 
         # 显示参数
-        self.board_margin = 40
-        self.cell_size = 35
-        self.stone_radius = 14
         self.highlight_cell = None  # 鼠标悬停高亮
         self.win_line = []
         self.show_coordinates = True
@@ -102,41 +174,63 @@ class BoardWidget(QWidget):
         self.animation_alpha = 0.0
         self.animation_timer = QTimer(self)
         self.animation_timer.timeout.connect(self._animate)
-        self.animation_timer.setInterval(20)
+        self.animation_timer.setInterval(16)
 
-        # 颜色方案
-        self.board_color = QColor(220, 179, 92)  # 木色
-        self.board_border_color = QColor(139, 90, 43)  # 深木色
-        self.line_color = QColor(50, 50, 50)
-        self.black_stone_color = QColor(30, 30, 30)
-        self.white_stone_color = QColor(240, 240, 240)
-        self.highlight_color = QColor(255, 215, 0, 100)  # 金色半透明
-        self.win_highlight_color = QColor(255, 50, 50, 180)  # 红色半透明
+        # 兼容旧字段
+        self.board_color = QColor(WOOD)
+        self.board_border_color = QColor(WOOD_EDGE)
+        self.line_color = QColor(GRID_COLOR)
+        self.black_stone_color = QColor('#16150f')
+        self.white_stone_color = QColor('#f8f3e9')
+        self.highlight_color = QColor(PALETTE['ACCENT'])
+        self.win_highlight_color = QColor(PALETTE['DANGER'])
 
-        self.setMouseTracking(True)
+    # ---- 几何 ----
+
+    def _update_geometry(self):
+        w, h = max(self.width(), 1), max(self.height(), 1)
+        size = float(min(w, h))
+        # 14 格网格 + 两侧各约 0.95 格的外边距（放坐标与木盘边框）
+        cell = size / (BOARD_SIZE - 1 + 1.9)
+        self.cell_size = cell
+        self.board_margin = cell * 0.95
+        self.stone_radius = cell * 0.44
+        self._gx0 = w / 2.0 - (BOARD_SIZE - 1) * cell / 2.0
+        self._gy0 = h / 2.0 - (BOARD_SIZE - 1) * cell / 2.0
+        return self._gx0, self._gy0, cell, self.board_margin
+
+    def _pt(self, row: int, col: int) -> QPointF:
+        return QPointF(self._gx0 + col * self.cell_size,
+                       self._gy0 + row * self.cell_size)
 
     def _board_to_widget(self, row: int, col: int) -> QPoint:
-        """棋盘坐标转widget坐标"""
-        x = self.board_margin + col * self.cell_size
-        y = self.board_margin + row * self.cell_size
-        return QPoint(x, y)
+        """棋盘坐标转 widget 坐标（整数，兼容旧接口）。"""
+        x = self._gx0 + col * self.cell_size
+        y = self._gy0 + row * self.cell_size
+        return QPoint(int(round(x)), int(round(y)))
 
     def _widget_to_board(self, x: int, y: int) -> Optional[Tuple[int, int]]:
-        """widget坐标转棋盘坐标"""
-        col = round((x - self.board_margin) / self.cell_size)
-        row = round((y - self.board_margin) / self.cell_size)
+        """widget 坐标转棋盘坐标。"""
+        if self.cell_size <= 0:
+            return None
+        col = round((x - self._gx0) / self.cell_size)
+        row = round((y - self._gy0) / self.cell_size)
         if 0 <= row < BOARD_SIZE and 0 <= col < BOARD_SIZE:
-            # 检查是否足够接近交叉点
-            px, py = self._board_to_widget(row, col).x(), self._board_to_widget(row, col).y()
-            if abs(x - px) < self.cell_size * 0.45 and abs(y - py) < self.cell_size * 0.45:
-                return (row, col)
+            px = self._gx0 + col * self.cell_size
+            py = self._gy0 + row * self.cell_size
+            if abs(x - px) < self.cell_size * 0.46 and \
+                    abs(y - py) < self.cell_size * 0.46:
+                return (int(row), int(col))
         return None
 
-    def paintEvent(self, event: QPaintEvent):
-        """绘制棋盘"""
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    # ---- 绘制 ----
 
+    def paintEvent(self, event: QPaintEvent):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+
+        self._update_geometry()
         self._draw_background(painter)
         self._draw_grid(painter)
         self._draw_star_points(painter)
@@ -144,175 +238,204 @@ class BoardWidget(QWidget):
         self._draw_win_line(painter)
         self._draw_highlight(painter)
         self._draw_animation_stone(painter)
-        self._draw_coordinates(painter)
+        if self.show_coordinates:
+            self._draw_coordinates(painter)
+        painter.end()
+
+    def _plate_rect(self) -> QRectF:
+        span = (BOARD_SIZE - 1) * self.cell_size
+        pad = self.board_margin
+        return QRectF(self._gx0 - pad, self._gy0 - pad,
+                      span + 2 * pad, span + 2 * pad)
 
     def _draw_background(self, painter: QPainter):
-        """绘制棋盘背景"""
-        # 外边框
-        board_width = (BOARD_SIZE - 1) * self.cell_size
-        board_rect = QRect(
-            self.board_margin - 20,
-            self.board_margin - 20,
-            board_width + 40,
-            board_width + 40
-        )
-
-        # 木纹渐变
-        tl = board_rect.topLeft()
-        br = board_rect.bottomRight()
-        gradient = QLinearGradient(QPointF(tl), QPointF(br))
-        gradient.setColorAt(0.0, QColor(230, 190, 110))
-        gradient.setColorAt(0.5, QColor(210, 165, 85))
-        gradient.setColorAt(1.0, QColor(225, 185, 100))
-
-        painter.setPen(QPen(self.board_border_color, 3))
-        painter.setBrush(QBrush(gradient))
-        painter.drawRoundedRect(board_rect, 8, 8)
+        plate = self._plate_rect()
+        radius = max(8.0, self.cell_size * 0.55)
+        # 底部投影
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(0, 0, 0, 70))
+        painter.drawRoundedRect(plate.translated(0, max(3.0, self.cell_size * 0.12)),
+                                radius, radius)
+        # 裁切到圆角木盘内绘制木纹
+        path = QPainterPath()
+        path.addRoundedRect(plate, radius, radius)
+        painter.save()
+        painter.setClipPath(path)
+        tex = _wood_texture()
+        painter.drawPixmap(plate.toRect(), tex)
+        # 左上光源 + 右下轻微压暗
+        grad = QLinearGradient(plate.topLeft(), plate.bottomRight())
+        grad.setColorAt(0.0, QColor(255, 245, 220, 26))
+        grad.setColorAt(0.55, QColor(255, 255, 255, 0))
+        grad.setColorAt(1.0, QColor(70, 40, 10, 26))
+        painter.fillRect(plate, grad)
+        # 木盘内描边高光
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.setPen(QPen(QColor(255, 245, 220, 55), 1.2))
+        painter.drawRoundedRect(plate.adjusted(1.5, 1.5, -1.5, -1.5),
+                                radius - 1, radius - 1)
+        painter.restore()
+        # 外描边
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.setPen(QPen(QColor(WOOD_EDGE), max(1.5, self.cell_size * 0.07)))
+        painter.drawRoundedRect(plate, radius, radius)
 
     def _draw_grid(self, painter: QPainter):
-        """绘制网格线"""
-        painter.setPen(QPen(self.line_color, 1))
-        board_width = (BOARD_SIZE - 1) * self.cell_size
-
+        span = (BOARD_SIZE - 1) * self.cell_size
+        pen = QPen(QColor(GRID_COLOR))
+        pen.setWidthF(max(1.0, self.cell_size * 0.035))
+        pen.setColor(QColor(95, 61, 21, 205))
+        painter.setPen(pen)
         for i in range(BOARD_SIZE):
-            # 水平线
-            y = self.board_margin + i * self.cell_size
-            painter.drawLine(
-                self.board_margin, y,
-                self.board_margin + board_width, y
-            )
-            # 垂直线
-            x = self.board_margin + i * self.cell_size
-            painter.drawLine(
-                x, self.board_margin,
-                x, self.board_margin + board_width
-            )
+            y = self._gy0 + i * self.cell_size
+            painter.drawLine(QPointF(self._gx0, y),
+                             QPointF(self._gx0 + span, y))
+            x = self._gx0 + i * self.cell_size
+            painter.drawLine(QPointF(x, self._gy0),
+                             QPointF(x, self._gy0 + span))
+        # 外框略粗
+        outer = QPen(QColor(95, 61, 21, 235))
+        outer.setWidthF(max(1.6, self.cell_size * 0.06))
+        painter.setPen(outer)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.drawRect(QRectF(self._gx0, self._gy0, span, span))
 
     def _draw_star_points(self, painter: QPainter):
-        """绘制星位点"""
-        star_points = [(3, 3), (3, 7), (3, 11),
-                       (7, 3), (7, 7), (7, 11),
-                       (11, 3), (11, 7), (11, 11)]
-
-        painter.setBrush(QBrush(self.line_color))
+        a = 3
+        b = BOARD_SIZE - 1 - a
+        m = BOARD_SIZE // 2
+        star_points = [(a, a), (a, b), (m, m), (b, a), (b, b)]
         painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QBrush(QColor(STAR_COLOR)))
+        radius = max(2.2, self.cell_size * 0.08)
         for row, col in star_points:
-            p = self._board_to_widget(row, col)
-            painter.drawEllipse(p, 3, 3)
+            painter.drawEllipse(self._pt(row, col), radius, radius)
+
+    @staticmethod
+    def _stone_colors(is_black: bool):
+        if is_black:
+            stops = ((0.0, '#5c6169'), (0.55, '#23262b'), (1.0, '#0d0f12'))
+            rim = '#3a382f'
+        else:
+            stops = ((0.0, '#fffdf9'), (0.55, '#efece4'), (1.0, '#cdc6b8'))
+            rim = '#5f3d15'
+        return stops, rim
+
+    def _draw_one_stone(self, painter: QPainter, center: QPointF,
+                        is_black: bool, alpha: float = 1.0,
+                        radius: Optional[float] = None):
+        r = self.stone_radius if radius is None else radius
+        painter.save()
+        painter.setOpacity(alpha)
+        # 接触投影：两层向下偏移椭圆
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(40, 25, 10, 85))
+        painter.drawEllipse(QPointF(center.x(), center.y() + r * 0.16),
+                            r * 0.98, r * 0.98)
+        painter.setBrush(QColor(40, 25, 10, 45))
+        painter.drawEllipse(QPointF(center.x(), center.y() + r * 0.26),
+                            r * 0.86, r * 0.86)
+        # 球面渐变
+        stops, rim = self._stone_colors(is_black)
+        grad = QRadialGradient(QPointF(center.x() - r * 0.32,
+                                       center.y() - r * 0.34), r * 1.55)
+        for pos, col in stops:
+            grad.setColorAt(pos, QColor(col))
+        painter.setBrush(QBrush(grad))
+        painter.setPen(QPen(QColor(rim), max(1.0, r * 0.11)))
+        painter.drawEllipse(center, r, r)
+        painter.restore()
 
     def _draw_stones(self, painter: QPainter):
-        """绘制棋子"""
         for r in range(BOARD_SIZE):
             for c in range(BOARD_SIZE):
                 stone = self.game.board[r, c]
                 if stone == EMPTY:
                     continue
-                p = self._board_to_widget(r, c)
-                if stone == BLACK:
-                    self._draw_black_stone(painter, p)
-                elif stone == WHITE:
-                    self._draw_white_stone(painter, p)
+                self._draw_one_stone(painter, self._pt(r, c),
+                                     stone == BLACK)
 
-        # 标记最后一步
+        # 最后一手标记：冷青小圆环
         if self.game.move_history:
             last_r, last_c = self.game.move_history[-1]
-            p = self._board_to_widget(last_r, last_c)
-            painter.setPen(QPen(QColor(255, 50, 50), 2))
+            center = self._pt(last_r, last_c)
+            is_black = self.game.board[last_r, last_c] == BLACK
+            ring_color = QColor(PALETTE['ACCENT']) if is_black \
+                else QColor(PALETTE['ACCENT_LO'])
+            pen = QPen(ring_color)
+            pen.setWidthF(max(1.5, self.stone_radius * 0.16))
+            painter.setPen(pen)
             painter.setBrush(Qt.BrushStyle.NoBrush)
-            painter.drawRect(p.x() - 5, p.y() - 5, 10, 10)
-
-    def _draw_black_stone(self, painter: QPainter, center: QPoint):
-        """绘制黑棋（立体效果）"""
-        # 阴影
-        painter.setBrush(QBrush(QColor(20, 20, 20, 80)))
-        painter.setPen(Qt.PenStyle.NoPen)
-        painter.drawEllipse(center.x() - self.stone_radius + 2,
-                            center.y() - self.stone_radius + 2,
-                            self.stone_radius * 2, self.stone_radius * 2)
-
-        # 主体
-        gradient = QRadialGradient(
-            center.x() - 3, center.y() - 4, self.stone_radius * 1.2
-        )
-        gradient.setColorAt(0.0, QColor(90, 90, 90))
-        gradient.setColorAt(0.7, QColor(40, 40, 40))
-        gradient.setColorAt(1.0, QColor(15, 15, 15))
-        painter.setBrush(QBrush(gradient))
-        painter.drawEllipse(center, self.stone_radius, self.stone_radius)
-
-    def _draw_white_stone(self, painter: QPainter, center: QPoint):
-        """绘制白棋（立体效果）"""
-        # 阴影
-        painter.setBrush(QBrush(QColor(50, 50, 50, 60)))
-        painter.setPen(Qt.PenStyle.NoPen)
-        painter.drawEllipse(center.x() - self.stone_radius + 2,
-                            center.y() - self.stone_radius + 2,
-                            self.stone_radius * 2, self.stone_radius * 2)
-
-        # 主体
-        gradient = QRadialGradient(
-            center.x() - 3, center.y() - 4, self.stone_radius * 1.2
-        )
-        gradient.setColorAt(0.0, QColor(255, 255, 255))
-        gradient.setColorAt(0.6, QColor(230, 230, 230))
-        gradient.setColorAt(1.0, QColor(180, 180, 180))
-        painter.setBrush(QBrush(gradient))
-        painter.setPen(QPen(QColor(150, 150, 150), 1))
-        painter.drawEllipse(center, self.stone_radius, self.stone_radius)
+            rr = self.stone_radius * 0.52
+            painter.drawEllipse(center, rr, rr)
 
     def _draw_win_line(self, painter: QPainter):
-        """绘制获胜连线高亮"""
-        if self.game.win_line and len(self.game.win_line) >= 5:
-            painter.setPen(QPen(self.win_highlight_color, 3))
-            for r, c in self.game.win_line:
-                p = self._board_to_widget(r, c)
-                painter.drawEllipse(p, self.stone_radius + 3, self.stone_radius + 3)
+        if self.game.win_line and len(self.game.win_line) >= 2:
+            pts = [self._pt(r, c) for r, c in self.game.win_line]
+            pen = QPen(QColor(232, 116, 124, 200))
+            pen.setWidthF(max(2.5, self.stone_radius * 0.42))
+            pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+            painter.setPen(pen)
+            painter.drawLine(pts[0], pts[-1])
+            ring = QPen(QColor(232, 116, 124, 230))
+            ring.setWidthF(max(1.6, self.stone_radius * 0.16))
+            painter.setPen(ring)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            for p in pts:
+                painter.drawEllipse(p, self.stone_radius * 1.08,
+                                    self.stone_radius * 1.08)
 
     def _draw_highlight(self, painter: QPainter):
-        """绘制鼠标悬停高亮"""
         if self.highlight_cell and not self.game.game_over:
             r, c = self.highlight_cell
             if self.game.is_legal_move(r, c):
-                p = self._board_to_widget(r, c)
-                painter.setBrush(QBrush(self.highlight_color))
-                painter.setPen(Qt.PenStyle.NoPen)
-                painter.drawEllipse(p, self.stone_radius, self.stone_radius)
+                center = self._pt(r, c)
+                is_black = self.game.current_player == BLACK
+                # 半透明虚影棋子
+                self._draw_one_stone(painter, center, is_black,
+                                     alpha=0.38, radius=self.stone_radius * 0.94)
+                painter.setPen(QPen(QColor(PALETTE['ACCENT']), 1.4))
+                painter.setBrush(Qt.BrushStyle.NoBrush)
+                painter.drawEllipse(center, self.stone_radius * 0.68,
+                                    self.stone_radius * 0.68)
 
     def _draw_animation_stone(self, painter: QPainter):
-        """绘制动画中的棋子"""
         if self.animation_stone and self.animation_alpha > 0:
             r, c, player = self.animation_stone
-            p = self._board_to_widget(r, c)
-            painter.save()
-            painter.setOpacity(self.animation_alpha)
-            if player == BLACK:
-                self._draw_black_stone(painter, p)
-            else:
-                self._draw_white_stone(painter, p)
-            painter.restore()
+            radius = self.stone_radius * (1.08 - 0.08 * self.animation_alpha)
+            self._draw_one_stone(painter, self._pt(r, c), player == BLACK,
+                                 alpha=self.animation_alpha, radius=radius)
 
     def _draw_coordinates(self, painter: QPainter):
-        """绘制坐标标签"""
-        painter.setPen(QPen(QColor(80, 80, 80)))
-        font = QFont('Arial', 8)
+        if self.cell_size < 14:
+            return
+        font = QFont()
+        font.setPixelSize(max(9, int(self.cell_size * 0.29)))
+        font.setBold(True)
         painter.setFont(font)
-
+        color = QColor(COORD_COLOR)
+        color.setAlpha(225)
+        painter.setPen(QPen(color))
+        pad = self.board_margin
+        # 列标 A-O（棋盘上方）
         for i in range(BOARD_SIZE):
-            # 列标签 A-O
-            x = self.board_margin + i * self.cell_size
-            y = self.board_margin - 18
-            label = chr(ord('A') + i)
-            painter.drawText(QRect(x - 10, y, 20, 15), Qt.AlignmentFlag.AlignCenter, label)
-
-            # 行标签 1-15
-            x = self.board_margin - 25
-            y = self.board_margin + i * self.cell_size - 7
-            painter.drawText(QRect(x, y, 20, 15), Qt.AlignmentFlag.AlignCenter, str(i + 1))
+            x = self._gx0 + i * self.cell_size
+            rect = QRectF(x - self.cell_size * 0.5,
+                          self._gy0 - pad * 0.62,
+                          self.cell_size, pad * 0.45)
+            painter.drawText(rect, Qt.AlignmentFlag.AlignCenter,
+                             chr(ord('A') + i))
+        # 行标 1-15（棋盘左侧）
+        for i in range(BOARD_SIZE):
+            y = self._gy0 + i * self.cell_size
+            rect = QRectF(self._gx0 - pad * 0.68,
+                          y - pad * 0.24,
+                          pad * 0.52, pad * 0.48)
+            painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, str(i + 1))
 
     def _animate(self):
-        """棋子动画"""
         if self.animation_alpha < 1.0:
-            self.animation_alpha = min(1.0, self.animation_alpha + 0.1)
+            self.animation_alpha = min(1.0, self.animation_alpha + 0.14)
             self.update()
         else:
             self.animation_timer.stop()
@@ -320,25 +443,23 @@ class BoardWidget(QWidget):
             self.update()
 
     def mouseMoveEvent(self, event: QMouseEvent):
-        """鼠标移动事件"""
         pos = event.position()
-        cell = self._widget_to_board(int(pos.x()), int(pos.y()))
+        cell = self._widget_to_board(pos.x(), pos.y())
         if cell != self.highlight_cell:
             self.highlight_cell = cell
             self.update()
 
     def mousePressEvent(self, event: QMouseEvent):
-        """鼠标点击事件"""
         if event.button() == Qt.MouseButton.LeftButton:
             pos = event.position()
-            cell = self._widget_to_board(int(pos.x()), int(pos.y()))
+            cell = self._widget_to_board(pos.x(), pos.y())
             if cell:
                 self.move_made.emit(cell[0], cell[1])
 
     def make_move(self, row: int, col: int, animate: bool = True) -> bool:
-        """落子"""
         player = self.game.current_player
         if self.game.make_move(row, col):
+            self.highlight_cell = None
             if animate:
                 self.animation_stone = (row, col, player)
                 self.animation_alpha = 0.0
@@ -349,7 +470,6 @@ class BoardWidget(QWidget):
         return False
 
     def undo_move(self) -> bool:
-        """悔棋"""
         if self.game.undo_move():
             self.game_state_changed.emit()
             self.update()
@@ -357,20 +477,17 @@ class BoardWidget(QWidget):
         return False
 
     def reset_board(self):
-        """重置棋盘"""
         self.game.reset()
         self.highlight_cell = None
         self.win_line = []
         self.animation_stone = None
         self.animation_alpha = 0.0
+        self.animation_timer.stop()
         self.game_state_changed.emit()
         self.update()
 
     def resizeEvent(self, event):
-        """窗口大小变化时调整棋盘大小"""
-        size = min(self.width(), self.height())
-        self.cell_size = max(20, (size - self.board_margin * 2) // (BOARD_SIZE - 1))
-        self.stone_radius = max(8, self.cell_size // 2 - 2)
+        self._update_geometry()
         super().resizeEvent(event)
 
 
@@ -597,8 +714,10 @@ class TrainingPanel(QDialog):
 
     def __init__(self, parent=None, config: dict = None):
         super().__init__(parent)
-        self.setWindowTitle("训练监控面板 v2.0")
-        self.setMinimumSize(800, 700)
+        apply_theme(QApplication.instance())
+        self.setWindowTitle("训练监控 · GomokuAI")
+        self.setMinimumSize(860, 720)
+        self.setObjectName("dialogRoot")
         self.config = config or {}
         self.training_thread: Optional[TrainingThread] = None
         self._weight_adjusting = False  # 防止采样权重联动时的递归信号
@@ -621,6 +740,8 @@ class TrainingPanel(QDialog):
 
     def _init_ui(self):
         layout = QVBoxLayout(self)
+        layout.setContentsMargins(16, 16, 16, 16)
+        layout.setSpacing(12)
 
         # 标签页
         tabs = QTabWidget()
@@ -631,7 +752,9 @@ class TrainingPanel(QDialog):
 
         # 模式选择
         mode_group = QGroupBox("训练模式")
-        mode_layout = QHBoxLayout()
+        mode_layout = QHBoxLayout(mode_group)
+        mode_layout.setContentsMargins(10, 14, 10, 10)
+        mode_group.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self.cb_self = QCheckBox("自我对弈 (self)")
         self.cb_self.setChecked(True)
         self.cb_trad = QCheckBox("传统AI对抗 (trad)")
@@ -645,12 +768,15 @@ class TrainingPanel(QDialog):
         mode_layout.addWidget(self.cb_self)
         mode_layout.addWidget(self.cb_trad)
         mode_layout.addWidget(self.cb_human)
-        mode_group.setLayout(mode_layout)
         control_layout.addWidget(mode_group)
 
         # 超参数
         param_group = QGroupBox("超参数")
-        param_layout = QGridLayout()
+        param_layout = QGridLayout(param_group)
+        param_layout.setContentsMargins(10, 14, 10, 10)
+        param_group.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        param_layout.setHorizontalSpacing(8)
+        param_layout.setVerticalSpacing(10)
 
         # 学习率 - 滑动条
         param_layout.addWidget(QLabel("学习率:"), 0, 0)
@@ -737,10 +863,10 @@ class TrainingPanel(QDialog):
         param_layout.addWidget(self.slider_eval_games, 2, 4)
         param_layout.addWidget(self.lbl_eval_games, 2, 5)
 
-        # 传统AI初始深度 — 训练时传统AI对抗的起始搜索深度（默认1，自动调参逐步增加）
-        param_layout.addWidget(QLabel("传统AI初始深度:"), 3, 0)
+        # 传统AI初始层数 — C++ 引擎的起始搜索层数（默认1，自动难度按胜率动态调整）
+        param_layout.addWidget(QLabel("传统AI初始层数:"), 3, 0)
         self.slider_trad_init_depth = QSlider(Qt.Orientation.Horizontal)
-        self.slider_trad_init_depth.setRange(1, 8)
+        self.slider_trad_init_depth.setRange(1, 16)
         self.slider_trad_init_depth.setValue(1)
         self.slider_trad_init_depth.setSingleStep(1)
         self.slider_trad_init_depth.setTickInterval(1)
@@ -767,12 +893,13 @@ class TrainingPanel(QDialog):
         param_layout.addWidget(self.slider_parallel, 3, 4)
         param_layout.addWidget(self.lbl_parallel, 3, 5)
 
-        param_group.setLayout(param_layout)
         control_layout.addWidget(param_group)
 
         # 混合比例
         mix_group = QGroupBox("数据采样权重")
-        mix_layout = QGridLayout()
+        mix_layout = QGridLayout(mix_group)
+        mix_layout.setContentsMargins(10, 14, 10, 10)
+        mix_group.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         mix_layout.addWidget(QLabel("Self:"), 0, 0)
         self.slider_self = QSlider(Qt.Orientation.Horizontal)
         self.slider_self.setRange(0, 100)
@@ -796,7 +923,6 @@ class TrainingPanel(QDialog):
         self.lbl_human = QLabel("10%")
         mix_layout.addWidget(self.slider_human, 2, 1)
         mix_layout.addWidget(self.lbl_human, 2, 2)
-        mix_group.setLayout(mix_layout)
         control_layout.addWidget(mix_group)
 
         # 连接滑块信号 — 联动绑定：调整任意一项，其余按比例补偿使总和=100
@@ -807,11 +933,13 @@ class TrainingPanel(QDialog):
         # 控制按钮
         btn_layout = QHBoxLayout()
         self.btn_start = QPushButton("开始训练")
+        self.btn_start.setProperty("variant", "primary")
         self.btn_start.clicked.connect(self._start_training)
         self.btn_pause = QPushButton("暂停")
         self.btn_pause.clicked.connect(self._pause_training)
         self.btn_pause.setEnabled(False)
         self.btn_stop = QPushButton("停止训练")
+        self.btn_stop.setProperty("variant", "danger")
         self.btn_stop.clicked.connect(self._stop_training)
         self.btn_stop.setEnabled(False)
         self.btn_save = QPushButton("保存检查点")
@@ -822,6 +950,7 @@ class TrainingPanel(QDialog):
         btn_layout.addWidget(self.btn_stop)
         btn_layout.addWidget(self.btn_save)
         control_layout.addLayout(btn_layout)
+        control_layout.addStretch()
 
         tabs.addTab(control_tab, "训练控制")
 
@@ -847,6 +976,7 @@ class TrainingPanel(QDialog):
 
         # 应用推荐配置按钮
         btn_apply_hw = QPushButton("应用推荐配置到训练参数")
+        btn_apply_hw.setProperty("variant", "primary")
         btn_apply_hw.clicked.connect(self._apply_hardware_config)
         hw_layout.addWidget(btn_apply_hw)
 
@@ -879,6 +1009,10 @@ class TrainingPanel(QDialog):
         self.lbl_elo = QLabel("ELO: -")
         info_bar.addWidget(self.lbl_elo)
         info_bar.addStretch()
+        for _lbl in (self.lbl_step, self.lbl_buffer, self.lbl_loss,
+                     self.lbl_lr, self.lbl_trad_wr, self.lbl_trad_depth,
+                     self.lbl_elo):
+            _lbl.setProperty("role", "metric")
         monitor_layout.addLayout(info_bar)
 
         # 图表区域（2×2 子图：损失、胜率、自动参数、学习率）
@@ -906,9 +1040,11 @@ class TrainingPanel(QDialog):
         # 日志
         self.log_text = QTextEdit()
         self.log_text.setReadOnly(True)
-        self.log_text.setMaximumHeight(120)
-        self.log_text.setStyleSheet("background-color: #3a3a3a; color: #d0d0d0; font-size: 11px;")
-        monitor_layout.addWidget(QLabel("训练日志:"))
+        self.log_text.setMaximumHeight(130)
+        self.log_text.setObjectName("logText")
+        lbl_log = QLabel("训练日志")
+        lbl_log.setProperty("role", "card-title")
+        monitor_layout.addWidget(lbl_log)
         monitor_layout.addWidget(self.log_text)
 
         tabs.addTab(monitor_tab, "监控")
@@ -1009,9 +1145,11 @@ class TrainingPanel(QDialog):
                 # 传统AI
                 'traditional': {
                     'initial_depth': self.slider_trad_init_depth.value(),
-                    'depth_range': [1, 8],
+                    'depth_range': [1, 16],
                     'games_per_adjust': 10,
-                    'target_win_rate': 0.20,
+                    'target_win_rate': 0.40,
+                    'upper_margin': 0.08,
+                    'min_samples': 20,
                     'win_rate_window': 100,
                     'adjust_step': 1,
                 },
@@ -1082,7 +1220,9 @@ class TrainingPanel(QDialog):
         # ── 信息栏 ──
         self.lbl_step.setText(f"步数: {status.get('global_step', 0)}")
         self.lbl_buffer.setText(f"缓冲: {status.get('buffer_size', 0)}")
-        self.lbl_trad_depth.setText(f"深度: {status.get('trad_depth', '-')}")
+        _trad_lvl = status.get('trad_level', status.get('trad_depth', '-'))
+        _trad_dep = status.get('trad_depth', '-')
+        self.lbl_trad_depth.setText(f"难度: L{_trad_lvl}·{_trad_dep}层")
         wr = status.get('trad_win_rate', 0)
         self.lbl_trad_wr.setText(f"胜率: {wr:.0%}")
         self.lbl_elo.setText(f"ELO: {status.get('elo_current', 0):.0f}")
@@ -1132,8 +1272,10 @@ class TrainingPanel(QDialog):
     def _style_ax(ax, title, xlabel, ylabel, style=None):
         """给图表坐标轴设置深色主题样式"""
         if style is None:
-            style = {'facecolor': '#1e1e1e', 'label_color': '#cccccc',
-                     'tick_color': '#999999', 'grid_alpha': 0.12}
+            style = {'facecolor': PALETTE['SURFACE'],
+                     'label_color': PALETTE['TEXT_DIM'],
+                     'tick_color': PALETTE['TEXT_FAINT'],
+                     'grid_alpha': 0.12}
         ax.set_facecolor(style['facecolor'])
         ax.spines['bottom'].set_color(style.get('tick_color', '#555'))
         ax.spines['top'].set_color(style.get('tick_color', '#555'))
@@ -1150,7 +1292,7 @@ class TrainingPanel(QDialog):
         """在空图表上添加'等待中'提示文字"""
         ax.text(0.5, 0.5, '等待训练数据...',
                 transform=ax.transAxes, ha='center', va='center',
-                fontsize=10, color='#888888', style='italic')
+                fontsize=10, color=PALETTE['TEXT_FAINT'], style='italic')
 
     def _init_charts(self):
         """初始化 matplotlib 图表（异常安全，失败时显示文字替代）"""
@@ -1159,48 +1301,57 @@ class TrainingPanel(QDialog):
             from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg as FigureCanvas
 
             self.fig = Figure(figsize=(8, 4.5), dpi=100)
-            self.fig.patch.set_facecolor('#3c3c3c')
+            self.fig.patch.set_facecolor(PALETTE['SURFACE'])
 
             style = {
-                'facecolor': '#3c3c3c',
-                'label_color': '#cccccc',
-                'tick_color': '#999999',
-                'grid_alpha': 0.15,
+                'facecolor': PALETTE['SURFACE'],
+                'label_color': PALETTE['TEXT_DIM'],
+                'tick_color': PALETTE['TEXT_FAINT'],
+                'grid_alpha': 0.12,
             }
+            accent = PALETTE['ACCENT']
+            danger = PALETTE['DANGER']
+            success = PALETTE['SUCCESS']
+            info = PALETTE['INFO']
+            dim = PALETTE['TEXT_DIM']
 
-            # 损失曲线 (左上) 红/绿/蓝
+            # 损失曲线 (左上)
             self.ax_loss = self.fig.add_subplot(2, 2, 1)
             self._style_ax(self.ax_loss, '损失曲线', '步数', '损失', style)
-            self.line_total, = self.ax_loss.plot([], [], '#ff6b6b', lw=1.5, label='总损失')
-            self.line_policy, = self.ax_loss.plot([], [], '#51cf66', lw=0.8, alpha=0.7, label='策略')
-            self.line_value, = self.ax_loss.plot([], [], '#339af0', lw=0.8, alpha=0.7, label='价值')
-            self.ax_loss.legend(fontsize=7, loc='upper right')
+            self.line_total, = self.ax_loss.plot([], [], danger, lw=1.6, label='总损失')
+            self.line_policy, = self.ax_loss.plot([], [], success, lw=0.9, alpha=0.8, label='策略')
+            self.line_value, = self.ax_loss.plot([], [], accent, lw=0.9, alpha=0.8, label='价值')
+            self.ax_loss.legend(fontsize=7, loc='upper right', facecolor=PALETTE['SURFACE'],
+                                edgecolor=PALETTE['BORDER'], labelcolor=dim)
             self._add_waiting_text(self.ax_loss)
 
             # 胜率曲线 (右上)
             self.ax_wr = self.fig.add_subplot(2, 2, 2)
             self._style_ax(self.ax_wr, 'NN vs 传统AI 胜率', '局数', '胜率', style)
-            self.line_wr, = self.ax_wr.plot([], [], '#ff6b6b', lw=1.5)
-            self.ax_wr.axhline(0.20, color='#fcc419', ls='--', lw=0.8, alpha=0.6, label='目标20%')
+            self.line_wr, = self.ax_wr.plot([], [], accent, lw=1.6)
+            self.ax_wr.axhline(0.40, color=PALETTE['INFO'], ls='--', lw=0.9,
+                               alpha=0.7, label='目标40%')
             self.ax_wr.set_ylim(-0.05, 1.05)
-            self.ax_wr.legend(fontsize=7, loc='upper left')
+            self.ax_wr.legend(fontsize=7, loc='upper left', facecolor=PALETTE['SURFACE'],
+                              edgecolor=PALETTE['BORDER'], labelcolor=dim)
             self._add_waiting_text(self.ax_wr)
 
             # MCTS/温度曲线 (左下)
             self.ax_mcts = self.fig.add_subplot(2, 2, 3)
             self._style_ax(self.ax_mcts, '自动参数趋势', '步数', 'MCTS模拟', style)
-            self.line_mcts, = self.ax_mcts.plot([], [], '#339af0', lw=1.5, label='MCTS')
+            self.line_mcts, = self.ax_mcts.plot([], [], accent, lw=1.5, label='MCTS')
             self.ax_mcts_twin = self.ax_mcts.twinx()
-            self.ax_mcts_twin.set_ylabel('温度', color='#ff6b6b', fontsize=8)
-            self.ax_mcts_twin.tick_params(colors='#ff6b6b', labelsize=7)
-            self.line_temp, = self.ax_mcts_twin.plot([], [], '#ff6b6b', lw=1, label='温度')
-            self.ax_mcts.legend(fontsize=7, loc='upper left')
+            self.ax_mcts_twin.set_ylabel('温度', color=danger, fontsize=8)
+            self.ax_mcts_twin.tick_params(colors=danger, labelsize=7)
+            self.line_temp, = self.ax_mcts_twin.plot([], [], danger, lw=1, label='温度')
+            self.ax_mcts.legend(fontsize=7, loc='upper left', facecolor=PALETTE['SURFACE'],
+                                edgecolor=PALETTE['BORDER'], labelcolor=dim)
             self._add_waiting_text(self.ax_mcts)
 
             # 学习率 (右下)
             self.ax_lr = self.fig.add_subplot(2, 2, 4)
             self._style_ax(self.ax_lr, '学习率', '步数', 'LR', style)
-            self.line_lr, = self.ax_lr.plot([], [], '#51cf66', lw=1.5)
+            self.line_lr, = self.ax_lr.plot([], [], success, lw=1.5)
             self._add_waiting_text(self.ax_lr)
 
             self.fig.tight_layout(pad=1.5)
@@ -1218,7 +1369,7 @@ class TrainingPanel(QDialog):
             # 显示错误信息替代图表
             err_label = QLabel(
                 f"图表加载失败: {e}\n请确认已安装 matplotlib")
-            err_label.setStyleSheet("color: #ff6b6b; padding: 20px;")
+            err_label.setStyleSheet(f"color: {PALETTE['DANGER']}; padding: 20px;")
             err_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
             self.chart_layout.addWidget(err_label)
 
@@ -1507,7 +1658,7 @@ class MainWindow(QMainWindow):
         gpu_name = torch.cuda.get_device_name(0) if torch.cuda.is_available() else "CPU"
         hw_tier = _HW_SUMMARY.get('gpu_tier_name', '未知')
         self.setWindowTitle(f"五子棋神经网络AI — {gpu_name} [{hw_tier}]")
-        self.setMinimumSize(900, 650)
+        self.setMinimumSize(1020, 700)
 
         # 显示硬件信息
         hw_gpu = _HW_SUMMARY.get('gpu', {})
@@ -1520,7 +1671,7 @@ class MainWindow(QMainWindow):
         train_cfg = _HW_CONFIG.get('training', {})
         self._recommended_mcts = train_cfg.get('num_mcts_simulations', 400)
         trad_cfg = train_cfg.get('traditional', {})
-        self._recommended_trad_depth = trad_cfg.get('initial_depth', 4)
+        self._recommended_trad_depth = trad_cfg.get('initial_depth', 1)
 
         # 游戏状态
         self.game_mode = 'human_black'
@@ -1558,44 +1709,104 @@ class MainWindow(QMainWindow):
         )
 
     def _init_ui(self):
-        """初始化UI"""
+        """初始化 UI — 现代深色卡片式布局"""
         central = QWidget()
+        central.setObjectName('appRoot')
         self.setCentralWidget(central)
-        main_layout = QHBoxLayout(central)
+        root_layout = QVBoxLayout(central)
+        root_layout.setContentsMargins(18, 16, 18, 10)
+        root_layout.setSpacing(14)
 
-        # 左侧：棋盘
+        # ── 顶部品牌栏 ──
+        header = QFrame()
+        header.setObjectName('headerBar')
+        h_layout = QHBoxLayout(header)
+        h_layout.setContentsMargins(20, 13, 20, 13)
+        h_layout.setSpacing(12)
+
+        brand_box = QVBoxLayout()
+        brand_box.setSpacing(1)
+        lbl_brand = QLabel("GOMOKU AI")
+        lbl_brand.setProperty("role", "title")
+        brand_box.addWidget(lbl_brand)
+        lbl_sub = QLabel("五子棋神经网络 · AlphaZero 风格训练系统")
+        lbl_sub.setProperty("role", "subtitle")
+        brand_box.addWidget(lbl_sub)
+        h_layout.addLayout(brand_box)
+        h_layout.addStretch()
+
+        gpu_tag = "GPU" if self.device.type == 'cuda' else "CPU"
+        gpu_name_short = _HW_SUMMARY.get('gpu', {}).get('name', 'CPU')
+        gpu_mem = _HW_SUMMARY.get('gpu', {}).get('total_memory_mb', 0)
+        if self.device.type == 'cuda':
+            chip_text = f"⚡ GPU · {gpu_name_short} · {gpu_mem} MB"
+        else:
+            chip_text = "⚡ CPU 推理模式"
+        hw_chip = QLabel(chip_text)
+        hw_chip.setProperty("role", "chip")
+        h_layout.addWidget(hw_chip)
+        root_layout.addWidget(header)
+
+        # ── 主体：棋盘 + 右侧面板 ──
+        content_layout = QHBoxLayout()
+        content_layout.setSpacing(16)
+
+        board_card = QFrame()
+        board_card.setObjectName('boardCard')
+        board_layout = QVBoxLayout(board_card)
+        board_layout.setContentsMargins(12, 12, 12, 12)
+        board_layout.setSpacing(0)
+
         self.board_widget = BoardWidget()
         self.board_widget.move_made.connect(self._on_human_move)
         self.board_widget.game_state_changed.connect(self._on_game_state_changed)
-        main_layout.addWidget(self.board_widget, 3)
+        board_layout.addWidget(self.board_widget)
+        content_layout.addWidget(board_card, 1)
 
         # 右侧面板
-        right_panel = QWidget()
-        right_panel.setMaximumWidth(280)
+        right_panel = QFrame()
+        right_panel.setObjectName('sidePanel')
+        right_panel.setFixedWidth(330)
         right_layout = QVBoxLayout(right_panel)
+        right_layout.setContentsMargins(14, 14, 14, 14)
+        right_layout.setSpacing(12)
 
-        # 对局信息
-        info_group = QGroupBox("对局信息")
-        info_layout = QVBoxLayout()
-        self.lbl_current_player = QLabel("当前: ● 黑棋")
-        self.lbl_current_player.setFont(QFont('Arial', 12, QFont.Weight.Bold))
-        info_layout.addWidget(self.lbl_current_player)
+        # 回合信息卡
+        turn_card = QFrame()
+        turn_card.setObjectName('turnCard')
+        turn_layout = QVBoxLayout(turn_card)
+        turn_layout.setContentsMargins(14, 12, 14, 12)
+        turn_layout.setSpacing(6)
 
-        self.lbl_move_count = QLabel("步数: 0")
-        info_layout.addWidget(self.lbl_move_count)
+        lbl_turn_title = QLabel("当前回合")
+        lbl_turn_title.setProperty("role", "card-title")
+        turn_layout.addWidget(lbl_turn_title)
 
+        self.lbl_current_player = QLabel("● 黑棋回合")
+        self.lbl_current_player.setProperty("role", "turn-text")
+        turn_layout.addWidget(self.lbl_current_player)
+
+        status_row = QHBoxLayout()
+        status_row.setSpacing(8)
         self.lbl_status = QLabel("状态: 等待落子")
-        info_layout.addWidget(self.lbl_status)
+        self.lbl_status.setProperty("role", "faint")
+        status_row.addWidget(self.lbl_status)
+        status_row.addStretch()
+        self.lbl_move_count = QLabel("步数: 0")
+        self.lbl_move_count.setProperty("role", "faint")
+        status_row.addWidget(self.lbl_move_count)
+        turn_layout.addLayout(status_row)
 
-        gpu_tag = "GPU" if self.device.type == 'cuda' else "CPU"
         self.lbl_ai_info = QLabel(f"推理设备: [{gpu_tag}]")
-        info_layout.addWidget(self.lbl_ai_info)
-        info_group.setLayout(info_layout)
-        right_layout.addWidget(info_group)
+        self.lbl_ai_info.setProperty("role", "metric")
+        turn_layout.addWidget(self.lbl_ai_info)
+        right_layout.addWidget(turn_card)
 
         # 模式选择
         mode_group = QGroupBox("对局模式")
-        mode_layout = QVBoxLayout()
+        mode_layout = QVBoxLayout(mode_group)
+        mode_layout.setContentsMargins(10, 16, 10, 10)
+        mode_layout.setSpacing(10)
         self.cmb_mode = QComboBox()
         self.cmb_mode.addItems(["玩家(黑) vs AI(白)", "玩家(白) vs AI(黑)",
                                 "AI vs AI", "传统AI(黑) vs NN(白)"])
@@ -1605,52 +1816,51 @@ class MainWindow(QMainWindow):
         self.cb_training = QCheckBox("训练数据收集模式")
         self.cb_training.toggled.connect(self._on_training_mode_toggled)
         mode_layout.addWidget(self.cb_training)
-        mode_group.setLayout(mode_layout)
         right_layout.addWidget(mode_group)
 
-        # 计算设备信息（仅显示，无可调参数）
-        gpu_status = "GPU (CUDA)" if self.device.type == 'cuda' else "CPU"
-        gpu_mem = _HW_SUMMARY.get('gpu', {}).get('total_memory_mb', 0)
-        gpu_name_short = _HW_SUMMARY.get('gpu', {}).get('name', 'CPU')
-        self.lbl_gpu_status = QLabel(
-            f"🧠 {gpu_status} | {gpu_name_short} ({gpu_mem}MB)")
-        self.lbl_gpu_status.setStyleSheet("color: #aaa; font-size: 10px; padding: 4px;")
-        right_layout.addWidget(self.lbl_gpu_status)
-
-        # 控制按钮
+        # 操作按钮
         ctrl_group = QGroupBox("操作")
-        ctrl_layout = QVBoxLayout()
+        ctrl_layout = QGridLayout(ctrl_group)
+        ctrl_layout.setContentsMargins(10, 16, 10, 10)
+        ctrl_layout.setHorizontalSpacing(8)
+        ctrl_layout.setVerticalSpacing(8)
 
         self.btn_new_game = QPushButton("新局")
+        self.btn_new_game.setProperty("variant", "primary")
         self.btn_new_game.clicked.connect(self._new_game)
-        ctrl_layout.addWidget(self.btn_new_game)
+        ctrl_layout.addWidget(self.btn_new_game, 0, 0)
 
         self.btn_undo = QPushButton("悔棋")
         self.btn_undo.clicked.connect(self._undo_move)
-        ctrl_layout.addWidget(self.btn_undo)
+        ctrl_layout.addWidget(self.btn_undo, 0, 1)
 
-        self.btn_load_model = QPushButton("加载模型...")
+        self.btn_load_model = QPushButton("加载模型")
         self.btn_load_model.clicked.connect(self._load_model_dialog)
-        ctrl_layout.addWidget(self.btn_load_model)
+        ctrl_layout.addWidget(self.btn_load_model, 1, 0)
 
         self.btn_training_panel = QPushButton("训练面板")
+        self.btn_training_panel.setProperty("variant", "success")
         self.btn_training_panel.clicked.connect(self._open_training_panel)
-        ctrl_layout.addWidget(self.btn_training_panel)
-
-        ctrl_group.setLayout(ctrl_layout)
+        ctrl_layout.addWidget(self.btn_training_panel, 1, 1)
         right_layout.addWidget(ctrl_group)
 
         # 棋谱列表
         move_group = QGroupBox("棋谱")
-        move_layout = QVBoxLayout()
+        move_layout = QVBoxLayout(move_group)
+        move_layout.setContentsMargins(10, 16, 10, 10)
         self.move_list = QListWidget()
-        self.move_list.setMaximumHeight(150)
         move_layout.addWidget(self.move_list)
-        move_group.setLayout(move_layout)
-        right_layout.addWidget(move_group)
+        right_layout.addWidget(move_group, 1)
 
-        right_layout.addStretch()
-        main_layout.addWidget(right_panel, 1)
+        gpu_status = "GPU (CUDA)" if self.device.type == 'cuda' else "CPU"
+        self.lbl_gpu_status = QLabel(
+            f"🧠 {gpu_status} | {gpu_name_short} ({gpu_mem}MB)")
+        self.lbl_gpu_status.setProperty("role", "faint")
+        self.lbl_gpu_status.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        right_layout.addWidget(self.lbl_gpu_status)
+
+        content_layout.addWidget(right_panel)
+        root_layout.addLayout(content_layout, 1)
 
         # 状态栏
         self.status_bar = QStatusBar()
@@ -1658,177 +1868,8 @@ class MainWindow(QMainWindow):
         self.status_bar.showMessage("就绪")
 
     def _apply_dark_theme(self):
-        """应用深灰主题 + 高对比度控件"""
-        palette = QPalette()
-        palette.setColor(QPalette.ColorRole.Window, QColor(60, 60, 60))
-        palette.setColor(QPalette.ColorRole.WindowText, QColor(220, 220, 220))
-        palette.setColor(QPalette.ColorRole.Base, QColor(75, 75, 75))
-        palette.setColor(QPalette.ColorRole.AlternateBase, QColor(90, 90, 90))
-        palette.setColor(QPalette.ColorRole.ToolTipBase, QColor(50, 50, 50))
-        palette.setColor(QPalette.ColorRole.ToolTipText, QColor(220, 220, 220))
-        palette.setColor(QPalette.ColorRole.Text, QColor(220, 220, 220))
-        palette.setColor(QPalette.ColorRole.Button, QColor(30, 30, 30))
-        palette.setColor(QPalette.ColorRole.ButtonText, QColor(230, 230, 230))
-        palette.setColor(QPalette.ColorRole.BrightText, QColor(255, 80, 80))
-        palette.setColor(QPalette.ColorRole.Link, QColor(80, 160, 255))
-        palette.setColor(QPalette.ColorRole.Highlight, QColor(60, 140, 230))
-        palette.setColor(QPalette.ColorRole.HighlightedText, QColor(255, 255, 255))
-        self.setPalette(palette)
-        # 黑色按钮 + 高对比度边框
-        self.setStyleSheet("""
-            QPushButton {
-                background-color: #1a1a1a;
-                color: #e0e0e0;
-                border: 2px solid #555555;
-                border-radius: 4px;
-                padding: 5px 14px;
-                min-height: 24px;
-                font-weight: bold;
-            }
-            QPushButton:hover {
-                background-color: #333333;
-                border: 2px solid #888888;
-            }
-            QPushButton:pressed {
-                background-color: #000000;
-                border: 2px solid #aaaaaa;
-            }
-            QPushButton:disabled {
-                background-color: #3a3a3a;
-                color: #888888;
-                border: 2px solid #444444;
-            }
-            QGroupBox {
-                border: 2px solid #666666;
-                border-radius: 6px;
-                margin-top: 10px;
-                padding-top: 16px;
-                font-weight: bold;
-                color: #d0d0d0;
-            }
-            QGroupBox::title {
-                subcontrol-origin: margin;
-                subcontrol-position: top left;
-                padding: 0 8px;
-                background-color: #3c3c3c;
-            }
-            QSlider::groove:horizontal {
-                border: 1px solid #666666;
-                height: 8px;
-                background: #4a4a4a;
-                border-radius: 4px;
-            }
-            QSlider::handle:horizontal {
-                background: #1a1a1a;
-                border: 2px solid #888888;
-                width: 18px;
-                margin: -6px 0;
-                border-radius: 9px;
-            }
-            QSlider::handle:horizontal:hover {
-                background: #333333;
-                border: 2px solid #aaaaaa;
-            }
-            QComboBox {
-                background-color: #2a2a2a;
-                color: #e0e0e0;
-                border: 2px solid #555555;
-                border-radius: 4px;
-                padding: 4px 10px;
-                min-height: 24px;
-            }
-            QComboBox:hover {
-                border: 2px solid #888888;
-            }
-            QComboBox::drop-down {
-                border: none;
-                width: 20px;
-            }
-            QProgressBar {
-                border: 2px solid #555555;
-                border-radius: 4px;
-                text-align: center;
-                background-color: #3a3a3a;
-                color: #e0e0e0;
-                min-height: 18px;
-            }
-            QProgressBar::chunk {
-                background-color: #4a90d9;
-                border-radius: 3px;
-            }
-            QCheckBox {
-                color: #d0d0d0;
-                spacing: 6px;
-            }
-            QCheckBox::indicator {
-                border: 2px solid #666666;
-                width: 16px;
-                height: 16px;
-                border-radius: 3px;
-                background-color: #3a3a3a;
-            }
-            QCheckBox::indicator:checked {
-                background-color: #4a90d9;
-                border: 2px solid #6ab0ff;
-            }
-            QCheckBox::indicator:hover {
-                border: 2px solid #999999;
-            }
-            QListWidget {
-                background-color: #3a3a3a;
-                color: #d0d0d0;
-                border: 2px solid #555555;
-                border-radius: 4px;
-            }
-            QStatusBar {
-                background-color: #2a2a2a;
-                color: #b0b0b0;
-                border-top: 2px solid #555555;
-            }
-            QMenuBar {
-                background-color: #2a2a2a;
-                color: #d0d0d0;
-                border-bottom: 2px solid #555555;
-            }
-            QMenuBar::item:selected {
-                background-color: #4a4a4a;
-            }
-            QLabel {
-                color: #d0d0d0;
-            }
-            QTabWidget::pane {
-                border: 2px solid #555555;
-                background-color: #3c3c3c;
-            }
-            QTabBar::tab {
-                background-color: #2a2a2a;
-                color: #b0b0b0;
-                border: 1px solid #555555;
-                padding: 6px 16px;
-                margin-right: 2px;
-            }
-            QTabBar::tab:selected {
-                background-color: #4a4a4a;
-                color: #ffffff;
-                border-bottom: 2px solid #4a90d9;
-            }
-            QTabBar::tab:hover {
-                background-color: #3a3a3a;
-            }
-            QTextEdit {
-                background-color: #3a3a3a;
-                color: #d0d0d0;
-                border: 2px solid #555555;
-                border-radius: 4px;
-            }
-            QSpinBox, QDoubleSpinBox {
-                background-color: #2a2a2a;
-                color: #e0e0e0;
-                border: 2px solid #555555;
-                border-radius: 4px;
-                padding: 2px 6px;
-            }
-        """)
+        """应用 GomokuAI 风格深色主题（全应用 QSS）"""
+        apply_theme(QApplication.instance())
 
     def _load_model(self):
         """加载模型（v2.0: 根据硬件配置创建自适应网络）"""
@@ -1947,8 +1988,8 @@ class MainWindow(QMainWindow):
             self.lbl_status.setText("对局结束")
             self.ai_thinking = False
         else:
-            player_str = "● 黑棋" if current == BLACK else "○ 白棋"
-            self.lbl_current_player.setText(f"当前: {player_str}")
+            player_str = "● 黑棋回合" if current == BLACK else "○ 白棋回合"
+            self.lbl_current_player.setText(player_str)
             if self.ai_thinking:
                 self.lbl_status.setText("AI思考中...")
             else:
@@ -2060,9 +2101,11 @@ class MainWindow(QMainWindow):
         self._update_move_list()
         self._update_info()
         stats = self.traditional_ai.get_stats()
-        gpu_tag = "[GPU]" if stats.get('gpu', False) else "[CPU]"
+        backend = stats.get('backend', 'python')
+        engine_tag = "[C++]" if backend == 'cpp' else "[Python]"
         self.status_bar.showMessage(
-            f"传统AI{stats['depth']}层 {gpu_tag} → {chr(ord('A')+move[1])}{move[0]+1} "
+            f"传统AI L{stats.get('level', stats['depth'])}·{stats['depth']}层 "
+            f"{engine_tag} → {chr(ord('A')+move[1])}{move[0]+1} "
             f"耗时 {stats['time']:.3f}s")
 
         # 传统AI走完后

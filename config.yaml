@@ -61,12 +61,14 @@ training:
     num_processes: 4           # 并行进程数（根据CPU核心数自动调整）
     mcts_simulations: 400      # 自我对弈MCTS模拟次数
 
-  # ── 传统AI ──
+  # ── 传统AI（C++ 引擎 + 动态难度） ──
   traditional:
-    initial_depth: 1          # 初始搜索深度（默认1，自动调参逐步增加）
-    depth_range: [1, 8]       # 深度范围（会根据GPU性能自动调整）
-    games_per_adjust: 10      # 每多少局调整一次深度
-    target_win_rate: 0.20     # 目标胜率（NN vs 传统AI）
+    initial_depth: 1          # 初始搜索层数（最低1层，自动调参逐步增加）
+    depth_range: [1, 8]       # 层数范围（动态难度的最低/最高等级）
+    games_per_adjust: 10      # 每多少局检查一次胜率
+    target_win_rate: 0.40     # 目标胜率（NN vs 传统AI）
+    upper_margin: 0.08        # 高于 目标+该余量 才考虑提升难度
+    min_samples: 20           # 至少积累多少局才允许调整
     win_rate_window: 100      # 胜率统计窗口
     adjust_step: 1
 

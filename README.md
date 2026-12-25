@@ -3,7 +3,24 @@
 基于 **AlphaZero 风格深度残差网络 + MCTS** 的五子棋对弈与训练系统。
 15×15 标准棋盘，支持硬件自适应配置、人机对弈、自我对弈训练与 Windows 后台服务化。
 
-## v2.0 新特性
+## v2.1 新特性
+
+### ⚡ 传统 AI 核心切换为 C++ 引擎
+- 接入 GomokuAI-PyC 的 C++ 计算核心（`cpp/src`，15×15 免费规则版本 `gomoku_engine_15`）
+- 训练/对弈速度大幅提升，且 C++ 引擎不可用时自动降级到旧 Python 引擎
+- 难度参数（搜索层数 / 时限 / VCF 预算 / 静止搜索层数）随每次请求下发，可实时动态切换
+
+### 🎯 40% 目标胜率动态难度
+- 神经网络 vs 传统 AI 目标胜率调整为 **40%**
+- 胜率低于 40% 时立即降低一个难度等级（削减搜索层数、静止搜索与 VCF），最低降到 1 层极简模式
+- 胜率高于 48% 且连续两次确认后提高一个等级，形成围绕 40% 的闭环调节
+- 难度调控状态随训练检查点一起保存，断点续训不丢失
+
+### 🎨 全新界面主题
+- 参考 GomokuAI 的深色冷青设计系统：卡片式布局、渐变按钮、圆角与细滚动条
+- 棋盘升级为程序化木纹 + 立体棋子 + 悬停虚影 + 最后一手环 + 胜利连线高亮
+
+## v2.0 特性（历史）
 
 ### 🚀 传统 AI 全面重写（训练速度提升 60 倍）
 - **迭代加深 + PVS 零窗口试探**：大幅提升搜索效率
@@ -73,6 +90,21 @@
 | Python | 3.10 / 3.11 |
 | GPU（推荐） | NVIDIA GPU + CUDA 11.8+（CPU 也可运行） |
 | 内存 | 8GB+ |
+| C++ 引擎 | CMake ≥ 3.16 + 支持 C++17 的编译器（MSVC / g++） |
+
+### 编译 C++ 传统 AI 引擎
+
+```bash
+# Linux / macOS
+cmake -S cpp -B cpp/build -DCMAKE_BUILD_TYPE=Release
+cmake --build cpp/build --target gomoku_engine_15 -j
+
+# Windows（MSVC，产物在 cpp/build/Release/gomoku_engine_15.exe）
+cmake -S cpp -B cpp/build -DCMAKE_BUILD_TYPE=Release
+cmake --build cpp/build --target gomoku_engine_15 --config Release
+```
+
+未编译时程序会自动使用旧版 Python 传统 AI 兜底，但速度与动态难度体验会下降。
 
 ### 硬件自适应等级
 

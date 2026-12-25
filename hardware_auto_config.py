@@ -388,21 +388,17 @@ def recommend_traditional_ai_depth(gpu_tier: str, cpu_count: int) -> Tuple[int, 
     Returns:
         (初始深度, 最小深度, 最大深度)
     """
-    if gpu_tier == 'tier_0':
-        # CPU 模式：GPU 加速不可用，搜索较慢
-        base = 2 if cpu_count <= 4 else 4
-        return (base, 1, min(6, cpu_count))
-
-    # GPU 加速版：搜索速度大幅提升
+    # C++ 引擎算力远高于旧 Python 引擎，且训练目标胜率为 40%，
+    # 初始一律从最低难度（1 层）起步，由 AutoDifficultyAdjuster 动态升降。
     depth_map = {
-        'tier_0': (1, 1, 4),
-        'tier_1': (1, 1, 6),
-        'tier_2': (1, 1, 8),     # 训练默认深度1，自动调参逐步增加
-        'tier_3': (2, 1, 10),
-        'tier_4': (3, 1, 12),
-        'tier_5': (4, 1, 16),
+        'tier_0': (1, 1, 6),
+        'tier_1': (1, 1, 8),
+        'tier_2': (1, 1, 8),
+        'tier_3': (1, 1, 10),
+        'tier_4': (1, 1, 12),
+        'tier_5': (1, 1, 16),
     }
-    return depth_map.get(gpu_tier, (4, 1, 8))
+    return depth_map.get(gpu_tier, (1, 1, 8))
 
 
 def recommend_learning_rate(batch_size: int) -> float:
@@ -544,7 +540,9 @@ def get_auto_config(overrides: Dict[str, Any] = None) -> Dict[str, Any]:
                 'initial_depth': trad_depth,
                 'depth_range': [trad_min, trad_max],
                 'games_per_adjust': 10,
-                'target_win_rate': 0.20,
+                'target_win_rate': 0.40,
+                'upper_margin': 0.08,
+                'min_samples': 20,
                 'win_rate_window': 100,
                 'adjust_step': 1,
             },
@@ -654,7 +652,7 @@ def format_auto_config_summary(config: Dict[str, Any]) -> str:
     trad = train.get('traditional', {})
     lines.append(f"   - 初始搜索深度: {trad.get('initial_depth', 4)}")
     lines.append(f"   - 深度范围:     {trad.get('depth_range', [1, 8])}")
-    lines.append(f"   - 目标胜率:     {trad.get('target_win_rate', 0.20):.0%}")
+    lines.append(f"   - 目标胜率:     {trad.get('target_win_rate', 0.40):.0%}")
 
     lines.append(f"\n💾 经验回放池:")
     rb = train.get('replay_buffer', {})
