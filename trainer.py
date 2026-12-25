@@ -1395,6 +1395,9 @@ class Trainer:
         # 训练历史记录
         self.loss_history: List[Dict] = []
         self.win_rate_history: List[Dict] = []
+        # 训练过程中每一局 NN vs 传统AI 的滚动胜率（用于监控页实时曲线）
+        self.trad_win_rate_history: List[Dict] = []
+        self._trad_hist_point = 0
 
         # PER 追踪
         self._last_sampled_indices: List[int] = []
@@ -1483,6 +1486,11 @@ class Trainer:
                 self.total_games_trad = state.get('total_games_trad', 0)
                 self.total_games_human = state.get('total_games_human', 0)
                 self.total_nn_wins = state.get('total_nn_wins', 0)
+                if state.get('trad_win_rate_history'):
+                    self.trad_win_rate_history = list(state['trad_win_rate_history'])
+                    self._trad_hist_point = max(
+                        [int(h.get('point', 0)) for h in self.trad_win_rate_history]
+                        + [len(self.trad_win_rate_history)])
             except Exception as e:
                 logger.warning(f"训练状态加载失败: {e}")
 
@@ -1531,6 +1539,7 @@ class Trainer:
                 'elo_current': self.elo_system.get_elo('current'),
                 'elo_best': self.elo_system.get_elo('best'),
                 'trad_adjuster': self.adjuster.state_dict(),
+                'trad_win_rate_history': self.trad_win_rate_history[-300:],
             }, state_tmp)
             os.replace(state_tmp, state_path)
         except Exception:
@@ -1567,6 +1576,28 @@ class Trainer:
             self.replay_buffer.add_batch(data)
             self.total_games_self += 1
 
+    def _record_trad_result(self, nn_won: bool, count_win: bool = True):
+        """记录一局 NN vs 传统AI 的结果，并维护供 GUI 实时显示的滚动胜率曲线。"""
+        self.adjuster.record_result(nn_won)
+        if nn_won and count_win:
+            self.total_nn_wins += 1
+        results = self.adjuster.recent_results
+        wins = sum(1 for r in results if r)
+        total = len(results)
+        rate = wins / total if total > 0 else 0.0
+        self._trad_hist_point += 1
+        self.trad_win_rate_history.append({
+            'point': self._trad_hist_point,
+            'step': self.global_step,
+            'win_rate': rate,
+            'wins': wins,
+            'total': total,
+            'level': self.adjuster.current_level,
+            'depth': self.adjuster.current_depth,
+        })
+        if len(self.trad_win_rate_history) > 1000:
+            self.trad_win_rate_history = self.trad_win_rate_history[-1000:]
+
     def _generate_traditional_data(self, num_games: int = 1):
         """生成传统AI对抗数据（C++ 引擎，按动态难度配置搜索）"""
         engine_cfg = self.adjuster.get_engine_config()
@@ -1597,9 +1628,7 @@ class Trainer:
             self.total_games_trad += 1
 
             nn_won = bool(getattr(worker, 'last_nn_won', False))
-            self.adjuster.record_result(nn_won)
-            if nn_won:
-                self.total_nn_wins += 1
+            self._record_trad_result(nn_won)
 
             if self.adjuster.should_adjust():
                 self.adjuster.adjust()
@@ -1903,7 +1932,7 @@ class Trainer:
                 nn_wins += 1
             else:
                 trad_wins += 1
-            self.adjuster.record_result(nn_won)
+            self._record_trad_result(nn_won, count_win=False)
 
             if (i + 1) % 10 == 0:
                 wr = nn_wins / (i + 1) if (i + 1) > 0 else 0
@@ -2369,7 +2398,11 @@ class Trainer:
             'trad_level': self.adjuster.current_level,
             'trad_profile': self.adjuster.get_engine_config(),
             'trad_target_win_rate': self.adjuster.target_win_rate,
-            'trad_win_rate': self.adjuster.get_win_rate(),
+            'trad_win_rate': recent_win_rate if recent_total > 0 else 0.0,
+            'trad_recent_wins': recent_wins,
+            'trad_recent_total': recent_total,
+            'trad_win_rate_history': (self.trad_win_rate_history[-300:]
+                                      if self.trad_win_rate_history else []),
             'elo_current': self.elo_system.get_elo('current'),
             'elo_best': self.elo_system.get_elo('best'),
             'auto_params': self.auto_params.get_summary(),

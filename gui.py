@@ -1310,8 +1310,18 @@ class TrainingConsole(QDialog):
             self.line_policy.set_data([], [])
             self.line_value.set_data([], [])
 
-        # 胜率曲线
-        if wr_hist:
+        # 胜率曲线：优先画训练过程中的实时滚动胜率（每局更新）
+        live_hist = status.get("trad_win_rate_history") or []
+        if live_hist:
+            self._clear_waiting_text(self.ax_wr)
+            xs = [float(h.get("point", i + 1)) for i, h in enumerate(live_hist)]
+            rates = [float(h.get("win_rate", 0.0)) for h in live_hist]
+            self.line_wr.set_data(xs, rates)
+            self.ax_wr.relim()
+            self.ax_wr.autoscale_view()
+            if len(xs) > 1:
+                self.ax_wr.set_xlim(xs[0], xs[-1])
+        elif wr_hist:
             self._clear_waiting_text(self.ax_wr)
             idx = list(range(len(wr_hist)))
             rates = []
@@ -1629,8 +1639,17 @@ class TrainingConsole(QDialog):
     def _update_status(self, status: dict):
         self.tile_step.set_value(str(status.get("global_step", 0)))
         self.tile_buffer.set_value(str(status.get("buffer_size", 0)))
-        wr = status.get("trad_win_rate", 0) or 0
-        self.tile_wr.set_value(f"{wr:.0%}")
+        recent_total = int(status.get("trad_recent_total", 0) or 0)
+        recent_wins = int(status.get("trad_recent_wins", 0) or 0)
+        if recent_total > 0:
+            wr = status.get("trad_win_rate")
+            if wr is None:
+                wr = recent_wins / recent_total
+            self.tile_wr.set_value(f"{float(wr):.0%}")
+            self.tile_wr.caption.setText(f"胜率 {recent_wins}/{recent_total}")
+        else:
+            self.tile_wr.set_value("—")
+            self.tile_wr.caption.setText("胜率")
         level = status.get("trad_level", status.get("trad_depth", "-"))
         depth = status.get("trad_depth", "-")
         self.tile_depth.set_value(f"L{level}·{depth}")
