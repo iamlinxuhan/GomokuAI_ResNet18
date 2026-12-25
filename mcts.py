@@ -48,7 +48,8 @@ class MCTS:
                  num_simulations: int = 400,
                  c_puct: float = 2.5,
                  virtual_loss: float = 3.0,
-                 device: torch.device = None):
+                 device: torch.device = None,
+                 batch_size: int = 8):
         """
         Args:
             model: 神经网络模型
@@ -62,6 +63,8 @@ class MCTS:
         self.c_puct = c_puct
         self.virtual_loss = virtual_loss
         self.device = device or torch.device('cpu')
+        # 每次神经网络前向评估的叶子节点数（批推理显著减少 GPU 启动开销）
+        self.batch_size = max(1, int(batch_size))
         self.root: Optional[MCTSNode] = None
 
     def search(self, game: GomokuGame, temperature: float = 1.0,
@@ -90,7 +93,7 @@ class MCTS:
         state_planes = game.get_state_planes()
         state_tensor = torch.from_numpy(state_planes).unsqueeze(0).to(self.device)
         self.model.eval()
-        with torch.no_grad():
+        with torch.inference_mode():
             policy_logits, value = self.model(state_tensor)
         policy_probs = F.softmax(policy_logits, dim=1).cpu().numpy().flatten()
 
@@ -117,11 +120,52 @@ class MCTS:
                 child = self.root.children[(r, c)]
                 child.prior = (1 - dirichlet_epsilon) * child.prior + dirichlet_epsilon * n
 
-        # 执行模拟
-        for _ in range(self.num_simulations):
-            node, search_path, sim_game = self._select(self.root, game.clone())
-            value = self._evaluate_and_expand(node, sim_game)
-            self._backpropagate(search_path, value)
+        # 执行模拟（批量叶子评估：一次前向评估多个叶子，降低 GPU 调用开销）
+        self.model.eval()
+        sims_done = 0
+        while sims_done < self.num_simulations:
+            batch_n = min(self.batch_size, self.num_simulations - sims_done)
+            pending = []
+            for _ in range(batch_n):
+                node, search_path, sim_game = self._select(self.root, game.clone())
+                pending.append((node, search_path, sim_game))
+
+            eval_items = []
+            for node, search_path, sim_game in pending:
+                if sim_game.game_over:
+                    self._undo_virtual_loss(search_path)
+                    value = 0.0 if sim_game.winner == 0 else -1.0
+                    self._backpropagate(search_path, value)
+                else:
+                    eval_items.append((node, search_path, sim_game))
+
+            if eval_items:
+                states = np.stack([sim_game.get_state_planes()
+                                   for _, _, sim_game in eval_items])
+                state_tensor = torch.from_numpy(states).to(self.device)
+                with torch.inference_mode():
+                    policy_logits, values = self.model(state_tensor)
+                probs_batch = F.softmax(policy_logits, dim=1).cpu().numpy()
+                vals = values.cpu().numpy().reshape(-1)
+
+                for j, (node, search_path, sim_game) in enumerate(eval_items):
+                    self._undo_virtual_loss(search_path)
+                    policy_probs = probs_batch[j]
+                    value = float(vals[j])
+
+                    legal_moves = sim_game.get_legal_moves()
+                    move_count = len(sim_game.move_history)
+                    center_weights = get_center_weights(move_count, strength=0.8)
+                    for r, c in legal_moves:
+                        idx = r * BOARD_SIZE + c
+                        node.children[(r, c)] = MCTSNode(
+                            parent=node,
+                            prior=policy_probs[idx] * center_weights[idx],
+                            move=(r, c)
+                        )
+                    self._backpropagate(search_path, value)
+
+            sims_done += batch_n
 
         # 计算访问概率
         action_probs = np.zeros(BOARD_SIZE * BOARD_SIZE, dtype=np.float32)
@@ -155,8 +199,23 @@ class MCTS:
             game.make_move(best_move[0], best_move[1])
             node = best_child
             search_path.append(node)
+            self._apply_virtual_loss(node)
 
         return node, search_path, game
+
+    def _apply_virtual_loss(self, node: MCTSNode):
+        """批内选择时给路径节点加虚拟损失，避免多个叶子重复走同一条路。"""
+        node.visit_count += 1
+        node.total_value -= self.virtual_loss
+        node.mean_value = node.total_value / node.visit_count
+
+    def _undo_virtual_loss(self, search_path: List[MCTSNode]):
+        """撤销 _select 阶段加的虚拟损失（根节点不加，只处理 path[1:]）。"""
+        for node in reversed(search_path[1:]):
+            node.visit_count -= 1
+            node.total_value += self.virtual_loss
+            node.mean_value = (node.total_value / node.visit_count
+                               if node.visit_count > 0 else 0.0)
 
     def _select_child(self, node: MCTSNode) -> Tuple[Tuple[int, int], MCTSNode]:
         """使用PUCT公式选择最佳子节点（随机破平，保证非确定性探索）"""
@@ -200,7 +259,7 @@ class MCTS:
         state_planes = game.get_state_planes()
         state_tensor = torch.from_numpy(state_planes).unsqueeze(0).to(self.device)
         self.model.eval()
-        with torch.no_grad():
+        with torch.inference_mode():
             policy_logits, value = self.model(state_tensor)
         policy_probs = F.softmax(policy_logits, dim=1).cpu().numpy().flatten()
         value = value.item()

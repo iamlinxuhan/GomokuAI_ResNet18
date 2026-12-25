@@ -16,6 +16,7 @@ v2.0 优化要点：
 """
 
 import os
+import gc
 import time
 import math
 import json
@@ -443,6 +444,8 @@ class TraditionalOpponentWorker:
             engine_config = profile_for_level(clamp_level(trad_depth))
         self.engine_config = dict(engine_config)
         self.trad_depth = int(self.engine_config.get('max_depth', trad_depth))
+        self.last_nn_time = 0.0
+        self.last_trad_time = 0.0
 
         self.trad_ai = TraditionalAI(
             search_depth=self.trad_depth,
@@ -473,22 +476,28 @@ class TraditionalOpponentWorker:
         nn_player = BLACK if nn_as_black else WHITE
         game_data = []
         move_count = 0
+        self.last_nn_time = 0.0
+        self.last_trad_time = 0.0
 
         while not game.game_over:
             if game.current_player == nn_player:
                 # 神经网络走子（使用MCTS）
+                _t0 = time.perf_counter()
                 action_probs, _ = mcts.search(
                     game,
                     temperature=0.5,
                     add_dirichlet_noise=True,
                     dirichlet_epsilon=0.1
                 )
+                self.last_nn_time += time.perf_counter() - _t0
                 state = game.get_state_planes()
                 game_data.append((state, action_probs, None, 'trad'))
                 move = get_best_move_from_probs(action_probs, game, deterministic=False)
             else:
-                # 传统AI走子（CPU快速搜索）
+                # 传统AI走子（C++ 引擎，毫秒级）
+                _t0 = time.perf_counter()
                 move = self.trad_ai.get_best_move(game)
+                self.last_trad_time += time.perf_counter() - _t0
                 if move:
                     state = game.get_state_planes()
                     action_probs = np.zeros(BOARD_SIZE * BOARD_SIZE, dtype=np.float32)
@@ -1084,7 +1093,16 @@ class Trainer:
 
         # ── 基本配置参数 ──
         self.batch_size = train_cfg.get('batch_size', 1024)
-        self.effective_batch_size = self.batch_size * self.gradient_accumulation_steps
+        # 单步实际送入网络的最大样本数（含 8 倍数据增强后的总样本）。
+        # RTX 3060 6GB 上 128ch/7blocks 网络的安全上限约 512 条；超过会 OOM。
+        # 可通过配置 training.max_train_samples 覆盖。
+        self.max_train_samples = max(64, int(train_cfg.get('max_train_samples', 512)))
+        if self.augmentation_enabled:
+            self.effective_batch_size = min(
+                self.batch_size, max(8, self.max_train_samples // 8)) * 8
+        else:
+            self.effective_batch_size = min(self.batch_size, self.max_train_samples)
+        self.effective_batch_size *= self.gradient_accumulation_steps
         self.num_mcts_simulations = train_cfg.get('num_mcts_simulations', 400)
         self.save_interval_minutes = train_cfg.get('save_interval_minutes', 5)
         self.auto_eval_games = train_cfg.get('auto_eval_games', 100)
@@ -1154,6 +1172,7 @@ class Trainer:
 
         # ── 自适应参数追踪（OOM降级后自动恢复用） ──
         self._target_batch_size = self.batch_size          # 原始目标值
+        self._target_max_train_samples = self.max_train_samples
         self._target_augmentation = self.augmentation_enabled
         self._oom_unsafe_levels: set = set()               # 已确认不安全的降级级别
         self._oom_count = 0                                # OOM 累计次数
@@ -1193,7 +1212,10 @@ class Trainer:
                 state = torch.load(state_path, map_location=self.device)
                 self.global_step = state.get('step', self.global_step)
                 if state.get('optimizer_state_dict'):
-                    self.optimizer.load_state_dict(state['optimizer_state_dict'])
+                    try:
+                        self.optimizer.load_state_dict(state['optimizer_state_dict'])
+                    except Exception as opt_err:
+                        logger.warning(f"优化器状态加载失败（网络结构可能已改变）: {opt_err}")
                 # 注意：auto_params 不从旧状态恢复——用户通过GUI滑条设置的初始值优先
                 # 自动调参控制器会在训练过程中根据最新情况重新调整参数
                 if state.get('trad_adjuster'):
@@ -1205,18 +1227,20 @@ class Trainer:
                 self.total_games_trad = state.get('total_games_trad', 0)
                 self.total_games_human = state.get('total_games_human', 0)
                 self.total_nn_wins = state.get('total_nn_wins', 0)
-
-                # 加载经验池（断点续训不丢数据）
-                buf_path = os.path.join(self.model_dir, 'replay_buffer.pt')
-                if os.path.exists(buf_path):
-                    try:
-                        self.replay_buffer.load(buf_path)
-                        logger.info(f"加载经验池: {len(self.replay_buffer)}条")
-                    except Exception as e:
-                        logger.warning(f"经验池加载失败: {e}")
-
             except Exception as e:
                 logger.warning(f"训练状态加载失败: {e}")
+
+        # 加载经验池（断点续训不丢数据）——独立于训练状态，避免被上面的失败阻断
+        for _name in ('replay_buffer.npz', 'replay_buffer.pt.npz',
+                      'replay_buffer.pt'):
+            buf_path = os.path.join(self.model_dir, _name)
+            if os.path.exists(buf_path):
+                try:
+                    self.replay_buffer.load(buf_path)
+                    logger.info(f"加载经验池: {len(self.replay_buffer)}条")
+                    break
+                except Exception as e:
+                    logger.warning(f"经验池加载失败({_name}): {e}")
 
     def _save_checkpoint(self):
         """安全保存模型和训练状态（先写临时文件再覆盖，防止OOM导致文件损坏）"""
@@ -1258,7 +1282,7 @@ class Trainer:
                 os.remove(state_tmp)
 
         # 保存经验池（让重启后能接着训练，不丢数据）
-        buf_path = os.path.join(self.model_dir, 'replay_buffer.pt')
+        buf_path = os.path.join(self.model_dir, 'replay_buffer.npz')
         try:
             self.replay_buffer.save(buf_path)
         except Exception as e:
@@ -1280,7 +1304,10 @@ class Trainer:
         for _ in range(num_games):
             if not self.running or self.paused:
                 break
+            _t0 = time.perf_counter()
             data = worker.play_game()
+            logger.info(
+                f"自我对弈一局: {time.perf_counter() - _t0:.1f}s ({len(data)}步)")
             self.replay_buffer.add_batch(data)
             self.total_games_self += 1
 
@@ -1302,7 +1329,14 @@ class Trainer:
             if hasattr(worker.trad_ai, 'new_game'):
                 worker.trad_ai.new_game()
             # 传统AI始终执黑先手（走天元），引导神经网络学习中盘应对
+            _t0 = time.perf_counter()
             data = worker.play_game(nn_as_black=False)
+            _elapsed = time.perf_counter() - _t0
+            logger.info(
+                f"NN vs 传统AI 一局: {_elapsed:.1f}s "
+                f"(NN思考 {worker.last_nn_time:.1f}s, "
+                f"传统AI落子合计 {worker.last_trad_time:.2f}s, "
+                f"{len(data)}步)")
             self.replay_buffer.add_batch(data)
             self.total_games_trad += 1
 
@@ -1330,16 +1364,27 @@ class Trainer:
 
         self.model.train()
 
-        # ── 自适应采样 ──
-        actual_batch = min(buf_size, self.batch_size)
+        # ── 自适应采样（按显存安全上限裁剪） ──
+        do_aug = self.augmentation_enabled and min(buf_size, self.batch_size) >= 32
+        if do_aug:
+            # 增强后最多 max_train_samples 条 → 原始采样数 = 上限 // 8
+            base_limit = max(8, self.max_train_samples // 8)
+            actual_batch = min(buf_size, self.batch_size, base_limit)
+        else:
+            actual_batch = min(buf_size, self.batch_size, self.max_train_samples)
         states, policy_targets, value_targets, indices = self.replay_buffer.sample(actual_batch)
         self._last_sampled_indices = indices
 
         # ── 数据增强（8倍扩增） ──
-        if self.augmentation_enabled and actual_batch >= 32:
+        if do_aug:
             states, policy_targets, value_targets = DataAugmentation.augment_batch(
                 states, policy_targets, value_targets
             )
+            if len(states) > self.max_train_samples:
+                sel = np.random.choice(len(states), self.max_train_samples, replace=False)
+                states = states[sel]
+                policy_targets = policy_targets[sel]
+                value_targets = value_targets[sel]
 
         states = torch.from_numpy(states).to(self.device)
         policy_targets = torch.from_numpy(policy_targets).to(self.device)
@@ -1615,111 +1660,138 @@ class Trainer:
                     time.sleep(1)
                     continue
 
-                # ── 获取智能调控参数 ──
-                ap = self.auto_params.get_params()
-                # 优先使用 OOM 自适应值（可能被降级或恢复），其次用滑条值
-                if self._oom_count > 0:
-                    auto_games = min(self._auto_games_current, ap.games_per_iteration)
-                elif games_per_iteration is not None:
-                    auto_games = min(games_per_iteration, ap.games_per_iteration)
-                else:
-                    auto_games = ap.games_per_iteration
+                oom_error = None
+                try:
+                        # ── 获取智能调控参数 ──
+                        ap = self.auto_params.get_params()
+                        # 优先使用 OOM 自适应值（可能被降级或恢复），其次用滑条值
+                        if self._oom_count > 0:
+                            auto_games = min(self._auto_games_current, ap.games_per_iteration)
+                        elif games_per_iteration is not None:
+                            auto_games = min(games_per_iteration, ap.games_per_iteration)
+                        else:
+                            auto_games = ap.games_per_iteration
 
-                # ── 生成训练数据 + 立即训练（边生成边训练，图表实时更新） ──
-                min_train = 64
+                        # ── 生成训练数据 + 立即训练（边生成边训练，图表实时更新） ──
+                        min_train = 64
 
-                if 'self' in self.modes:
-                    self._generate_self_play_data(auto_games)
-                    self._train_immediately(min_train)
+                        if 'self' in self.modes:
+                            self._generate_self_play_data(auto_games)
+                            self._train_immediately(min_train)
 
-                if 'trad' in self.modes:
-                    self._generate_traditional_data(auto_games)
-                    self._train_immediately(min_train)
+                        if 'trad' in self.modes:
+                            self._generate_traditional_data(auto_games)
+                            self._train_immediately(min_train)
 
-                # ── 智能参数更新 ──
-                self.auto_params.update(
-                    global_step=self.global_step,
-                    total_steps=total_steps,
-                    loss_info=getattr(self, '_last_loss_info', {}),
-                    win_rate=self.adjuster.get_win_rate(),
-                    buffer_size=len(self.replay_buffer),
-                )
+                        # ── 智能参数更新 ──
+                        self.auto_params.update(
+                            global_step=self.global_step,
+                            total_steps=total_steps,
+                            loss_info=getattr(self, '_last_loss_info', {}),
+                            win_rate=self.adjuster.get_win_rate(),
+                            buffer_size=len(self.replay_buffer),
+                        )
 
-                # ── 进度日志 ──
-                if self.global_step % 100 == 0:
-                    buf_stats = self.replay_buffer.get_stats()
-                    ap_summary = self.auto_params.get_summary()
-                    li = getattr(self, '_last_loss_info', {})
-                    logger.info(
-                        f"步 {self.global_step}/{total_steps} | "
-                        f"Loss: {li.get('total_loss', 0):.4f} | "
-                        f"Buffer: {buf_stats['total']} | "
-                        f"LR: {li.get('learning_rate', 0):.6f}"
-                    )
-                    logger.info(
-                        f"  自动: phase={ap_summary['phase']} | "
-                        f"MCTS={ap_summary['mcts_simulations']} | "
-                        f"温度={ap_summary['temperature']:.3f} | "
-                        f"噪声={ap_summary['dirichlet_epsilon']:.3f} | "
-                        f"PUCT={ap_summary['c_puct']:.2f} | "
-                        f"局/轮={ap_summary['games_per_iteration']} | "
-                        f"传统AI={profile_summary(self.adjuster.get_engine_config())}"
-                    )
+                        # ── 进度日志 ──
+                        if self.global_step % 100 == 0:
+                            buf_stats = self.replay_buffer.get_stats()
+                            ap_summary = self.auto_params.get_summary()
+                            li = getattr(self, '_last_loss_info', {})
+                            logger.info(
+                                f"步 {self.global_step}/{total_steps} | "
+                                f"Loss: {li.get('total_loss', 0):.4f} | "
+                                f"Buffer: {buf_stats['total']} | "
+                                f"LR: {li.get('learning_rate', 0):.6f}"
+                            )
+                            logger.info(
+                                f"  自动: phase={ap_summary['phase']} | "
+                                f"MCTS={ap_summary['mcts_simulations']} | "
+                                f"温度={ap_summary['temperature']:.3f} | "
+                                f"噪声={ap_summary['dirichlet_epsilon']:.3f} | "
+                                f"PUCT={ap_summary['c_puct']:.2f} | "
+                                f"局/轮={ap_summary['games_per_iteration']} | "
+                                f"传统AI={profile_summary(self.adjuster.get_engine_config())}"
+                            )
 
-                # ── 定期评估 ──
-                if self.global_step > 0 and self.global_step % self.eval_interval_steps == 0:
-                    logger.info("评估模型中...")
-                    eval_result = self._evaluate_models(num_games=50)
-                    self.win_rate_history.append({
-                        'step': self.global_step,
-                        **eval_result,
-                    })
-                    self._save_checkpoint()
-                    if eval_result['win_rate'] > 0.55:
-                        self.elo_system.update('current', 'best', 50)
-                        # 复制最佳模型
-                        self.best_model.load_state_dict(self.model.state_dict())
+                        # ── 定期评估 ──
+                        if self.global_step > 0 and self.global_step % self.eval_interval_steps == 0:
+                            logger.info("评估模型中...")
+                            eval_result = self._evaluate_models(num_games=50)
+                            self.win_rate_history.append({
+                                'step': self.global_step,
+                                **eval_result,
+                            })
+                            self._save_checkpoint()
+                            if eval_result['win_rate'] > 0.55:
+                                self.elo_system.update('current', 'best', 50)
+                                # 复制最佳模型
+                                self.best_model.load_state_dict(self.model.state_dict())
 
-                # ── 定时自动保存 ──
-                elapsed = time.time() - last_save_time
-                if elapsed > self.save_interval_minutes * 60:
-                    self._save_checkpoint()
-                    last_save_time = time.time()
+                        # ── 定时自动保存 ──
+                        elapsed = time.time() - last_save_time
+                        if elapsed > self.save_interval_minutes * 60:
+                            self._save_checkpoint()
+                            last_save_time = time.time()
 
-                # ── 定时自动评估 NN vs 传统AI ──
-                eval_elapsed = time.time() - last_eval_time
-                if eval_elapsed > eval_interval_seconds and len(self.replay_buffer) >= self.batch_size * 2:
-                    logger.info(f"自动评估: {self.auto_eval_games}局 NN vs 传统AI...")
-                    eval_vs_trad = self._auto_evaluate_vs_traditional(num_games=self.auto_eval_games)
-                    self.win_rate_history.append({
-                        'step': self.global_step,
-                        'type': 'auto_eval_vs_trad',
-                        **eval_vs_trad,
-                    })
-                    last_eval_time = time.time()
+                        # ── 定时自动评估 NN vs 传统AI ──
+                        eval_elapsed = time.time() - last_eval_time
+                        if eval_elapsed > eval_interval_seconds and len(self.replay_buffer) >= self.batch_size * 2:
+                            logger.info(f"自动评估: {self.auto_eval_games}局 NN vs 传统AI...")
+                            eval_vs_trad = self._auto_evaluate_vs_traditional(num_games=self.auto_eval_games)
+                            self.win_rate_history.append({
+                                'step': self.global_step,
+                                'type': 'auto_eval_vs_trad',
+                                **eval_vs_trad,
+                            })
+                            last_eval_time = time.time()
 
-                # ── 自适应恢复：显存空闲时逐步恢复被OOM降低的参数 ──
-                if self.device.type == 'cuda' and self._oom_count > 0:
-                    if self.global_step - self._last_restore_check >= self._restore_interval:
-                        self._try_restore_params()
-                        self._last_restore_check = self.global_step
+                        # ── 自适应恢复：显存空闲时逐步恢复被OOM降低的参数 ──
+                        if self.device.type == 'cuda' and self._oom_count > 0:
+                            if self.global_step - self._last_restore_check >= self._restore_interval:
+                                self._try_restore_params()
+                                self._last_restore_check = self.global_step
 
-                # ── 参数日志（每 5 分钟） ──
-                params_elapsed = time.time() - last_params_log_time
-                if params_elapsed > 300:
-                    ap_summary = self.auto_params.get_summary()
-                    logger.info(f"[自动参数] {ap_summary}")
-                    last_params_log_time = time.time()
+                        # ── 参数日志（每 5 分钟） ──
+                        params_elapsed = time.time() - last_params_log_time
+                        if params_elapsed > 300:
+                            ap_summary = self.auto_params.get_summary()
+                            logger.info(f"[自动参数] {ap_summary}")
+                            last_params_log_time = time.time()
 
-        except KeyboardInterrupt:
-            logger.info("训练被用户中断")
-        except RuntimeError as e:
-            if 'out of memory' in str(e).lower():
-                self._handle_oom(total_steps, games_per_iteration)
-            else:
-                logger.error(f"训练错误 (step={self.global_step}): {e}", exc_info=True)
-        except Exception as e:
-            logger.error(f"训练错误 (step={self.global_step}): {e}", exc_info=True)
+                except KeyboardInterrupt:
+                    logger.info("训练被用户中断")
+                    break
+                except RuntimeError as exc:
+                    msg = str(exc)
+                    if 'out of memory' in msg.lower():
+                        oom_error = msg
+                    else:
+                        logger.error(f"训练错误 (step={self.global_step}): {msg}",
+                                     exc_info=True)
+                        break
+                except Exception as exc:
+                    logger.error(f"训练错误 (step={self.global_step}): {exc}",
+                                 exc_info=True)
+                    break
+
+                if oom_error is not None:
+                    # 注意：此时 except 块已结束，异常 traceback 释放，
+                    # _train_step 里的激活张量才会真正被回收。
+                    gc.collect()
+                    if self.device.type == 'cuda':
+                        torch.cuda.empty_cache()
+                    logger.warning(
+                        f"⚠️ 训练显存不足 (step={self.global_step})，"
+                        f"清理显存并降级后重试")
+                    if not self._handle_oom(total_steps, games_per_iteration):
+                        logger.error(f"❌ OOM 恢复失败（已尝试 {self._oom_count} 次），训练终止")
+                        break
+                    gc.collect()
+                    if self.device.type == 'cuda':
+                        torch.cuda.empty_cache()
+                    time.sleep(0.2)
+                    continue
+
         finally:
             self._save_checkpoint()
             logger.info(f"训练已停止 (step={self.global_step})")
@@ -1774,116 +1846,167 @@ class Trainer:
                 restored_anything = True
 
         if restored_anything:
+            if self.augmentation_enabled:
+                self.effective_batch_size = min(
+                    self.batch_size, max(8, self.max_train_samples // 8)) * 8
+            else:
+                self.effective_batch_size = min(self.batch_size, self.max_train_samples)
+            self.effective_batch_size *= self.gradient_accumulation_steps
             torch.cuda.empty_cache()
             logger.info(f"   当前显存使用率: {usage*100:.0f}%")
 
-    def _handle_oom(self, total_steps, games_per_iteration):
-        """OOM 自动恢复：逐级降级直到显存安全"""
+    def _handle_oom(self, total_steps, games_per_iteration) -> bool:
+        """OOM 自动恢复：逐级降级。返回 True 表示可以继续训练。
+
+        注意：本方法不再递归调用 train_loop。调用方（train_loop）在异常块
+        结束后已经释放了失败的 _train_step 帧，这里的降级和重试才真正有效。
+        """
         self._oom_count += 1
         oom_count = self._oom_count
-
         logger.warning(f"⚠️ OOM #{oom_count} at step={self.global_step}，正在保存数据并降级...")
-        torch.cuda.empty_cache()
+        if self.device.type == 'cuda':
+            torch.cuda.empty_cache()
 
-        # ── 先保存数据防止丢失（清缓存后 GPU 内存已释放，保存安全） ──
+        # ── 先保存数据防止丢失（包含经验池） ──
         try:
             self._save_checkpoint()
-            logger.info(f"   模型已安全保存 (step={self.global_step})")
+            logger.info(f"   模型与经验池已安全保存 (step={self.global_step})")
         except Exception as save_err:
             logger.warning(f"   模型保存失败: {save_err}")
 
-        try:
-            buf_path = os.path.join(self.model_dir, f'replay_buffer_step{self.global_step}.npz')
-            self.replay_buffer.save(buf_path)
-            logger.info(f"   经验池已保存 ({len(self.replay_buffer)}条)")
-        except Exception as buf_err:
-            logger.warning(f"   经验池保存失败: {buf_err}")
-
-        # 标记当前级别为 unsafe（恢复时跳过）
-        if oom_count == 1:
-            self._oom_unsafe_levels.add('batch')
-        elif oom_count == 2:
-            self._oom_unsafe_levels.add('aug')
-        elif oom_count == 3:
-            self._oom_unsafe_levels.add('batch_2')
-        elif oom_count == 4:
-            self._oom_unsafe_levels.add('network')
-
-        # 同步降低每轮对弈局数
-        old_games = games_per_iteration
+        # ── 同步降低每轮对弈局数（写回成员，重新进入循环后生效） ──
+        old_games = self._auto_games_current
         if oom_count <= 2:
-            games_per_iteration = max(1, games_per_iteration - 1)
+            self._auto_games_current = max(1, self._auto_games_current - 1)
         else:
-            games_per_iteration = 1
-        if old_games != games_per_iteration:
-            logger.info(f"   每轮对弈局数: {old_games} → {games_per_iteration}")
+            self._auto_games_current = 1
+        if old_games != self._auto_games_current:
+            logger.info(f"   每轮对弈局数: {old_games} → {self._auto_games_current}")
 
+        # ── 逐级降级 ──
         if oom_count == 1:
-            # 第一级：batch_size 砍半
+            # 第一级：单步样本上限与 batch_size 砍半
+            self._oom_unsafe_levels.add('batch')
+            old_lim = self.max_train_samples
+            self.max_train_samples = max(32, self.max_train_samples // 2)
             old_bs = self.batch_size
             self.batch_size = max(16, self.batch_size // 2)
             self.gradient_accumulation_steps = min(4, self.gradient_accumulation_steps * 2)
+            logger.info(f"   单步样本上限: {old_lim} → {self.max_train_samples}")
             logger.info(f"   batch_size: {old_bs} → {self.batch_size}")
             logger.info(f"   梯度累积: → {self.gradient_accumulation_steps}")
-            self._retry_training(total_steps, games_per_iteration)
 
         elif oom_count == 2:
-            # 第二级：关闭数据增强（8倍内存释放）
+            # 第二级：关闭数据增强
+            self._oom_unsafe_levels.add('aug')
             self.augmentation_enabled = False
-            logger.info(f"   数据增强: 已关闭（显存降到 1/8）")
-            self._retry_training(total_steps, games_per_iteration)
+            logger.info(f"   数据增强: 已关闭")
 
         elif oom_count == 3:
-            # 第三级：batch_size 再砍半
+            # 第三级：单步样本上限再砍半
+            self._oom_unsafe_levels.add('samples_2')
+            old_lim = self.max_train_samples
+            self.max_train_samples = max(16, self.max_train_samples // 2)
             old_bs = self.batch_size
             self.batch_size = max(8, self.batch_size // 2)
+            logger.info(f"   单步样本上限: {old_lim} → {self.max_train_samples}")
             logger.info(f"   batch_size: {old_bs} → {self.batch_size}")
-            self._retry_training(total_steps, games_per_iteration)
 
         elif oom_count == 4:
-            # 第四级：缩小网络（减少通道数）
-            logger.info(f"   缩小网络以减少显存占用...")
-            try:
-                old_filters = self.model.num_filters
-                new_filters = max(32, old_filters // 2)
-                new_blocks = max(3, self.model.num_res_blocks - 2)
-                from network import GomokuNet
-                new_model = GomokuNet(
-                    num_filters=new_filters,
-                    num_res_blocks=new_blocks,
-                    use_se=False,  # 关掉SE省显存
-                ).to(self.device)
-                # 只复制能匹配的权重
-                old_sd = self.model.state_dict()
-                new_sd = new_model.state_dict()
-                for k in new_sd:
-                    if k in old_sd and old_sd[k].shape == new_sd[k].shape:
-                        new_sd[k] = old_sd[k]
-                new_model.load_state_dict(new_sd)
-                self.model = new_model
-                logger.info(f"   网络: {old_filters}ch→{new_filters}ch, SE已关闭")
-            except Exception as net_err:
-                logger.warning(f"   网络缩小失败: {net_err}")
+            # 第四级：缩小网络（减少通道数与残差块，关闭 SE）
+            self._oom_unsafe_levels.add('network')
+            logger.info("   缩小网络以减少显存占用...")
+            self._shrink_network()
+            old_lim = self.max_train_samples
+            self.max_train_samples = max(16, self.max_train_samples // 2)
+            logger.info(f"   单步样本上限: {old_lim} → {self.max_train_samples}")
 
-            # 重建优化器（新网络参数不同）
+        elif oom_count == 5:
+            # 第五级：关闭混合精度，继续减样本
+            self._oom_unsafe_levels.add('amp')
+            self.mixed_precision = False
+            self.scaler = None
+            old_lim = self.max_train_samples
+            self.max_train_samples = max(16, self.max_train_samples // 2)
+            logger.info("   混合精度: 已关闭")
+            logger.info(f"   单步样本上限: {old_lim} → {self.max_train_samples}")
+
+        else:
+            return False
+
+        # 重新计算有效批大小
+        if self.augmentation_enabled:
+            self.effective_batch_size = min(
+                self.batch_size, max(8, self.max_train_samples // 8)) * 8
+        else:
+            self.effective_batch_size = min(self.batch_size, self.max_train_samples)
+        self.effective_batch_size *= self.gradient_accumulation_steps
+        logger.info(
+            f"   降级完成: batch={self.batch_size}, 单步上限={self.max_train_samples}, "
+            f"有效Batch={self.effective_batch_size}, "
+            f"增强={'开' if self.augmentation_enabled else '关'}, "
+            f"AMP={'开' if self.mixed_precision else '关'}")
+        if self.device.type == 'cuda':
+            torch.cuda.empty_cache()
+        return True
+
+    def _shrink_network(self) -> bool:
+        """缩小网络结构并重建优化器 / 最佳模型（保持权重形状兼容的部分）。"""
+        try:
+            from network import GomokuNet
             from torch import optim
+
+            old_filters = self.model.num_filters
+            old_blocks = self.model.num_res_blocks
+            new_filters = max(16, old_filters // 2)
+            new_blocks = max(2, old_blocks - 2)
+            policy_ch = self.model.policy_conv.out_channels
+            value_ch = self.model.value_conv.out_channels
+            value_hidden = self.model.value_fc1.out_features
+
+            new_model = GomokuNet(
+                num_filters=new_filters,
+                num_res_blocks=new_blocks,
+                policy_channels=policy_ch,
+                value_channels=value_ch,
+                value_hidden=value_hidden,
+                use_se=False,
+            )
+            old_sd = {k: v.detach().cpu().clone()
+                      for k, v in self.model.state_dict().items()}
+            new_sd = new_model.state_dict()
+            for k in new_sd:
+                if k in old_sd and old_sd[k].shape == new_sd[k].shape:
+                    new_sd[k] = old_sd[k]
+            new_model.load_state_dict(new_sd)
+            new_model = new_model.to(self.device)
+            self.model = new_model
+
+            # best_model 同步结构，避免后续评估 state_dict 形状不匹配
+            best = GomokuNet(
+                num_filters=new_filters,
+                num_res_blocks=new_blocks,
+                policy_channels=policy_ch,
+                value_channels=value_ch,
+                value_hidden=value_hidden,
+                use_se=False,
+            ).to(self.device)
+            best.load_state_dict(new_model.state_dict())
+            self.best_model = best
+
             self.optimizer = optim.SGD(
                 self.model.parameters(), lr=self.base_lr,
                 momentum=0.9, weight_decay=1e-4)
-            self._retry_training(total_steps, games_per_iteration)
+            self.scheduler = optim.lr_scheduler.CosineAnnealingWarmRestarts(
+                self.optimizer, T_0=max(1, self.warmup_steps * 4),
+                T_mult=2, eta_min=self.base_lr * 0.01)
 
-        else:
-            logger.error(f"❌ OOM 恢复失败（已尝试 {oom_count} 次），训练终止")
-            self._save_checkpoint()
-
-    def _retry_training(self, total_steps, games_per_iteration):
-        """OOM 恢复后继续训练（非递归，重新进入主循环）"""
-        self.running = True
-        self.paused = False
-        logger.info(f"   恢复训练 (step={self.global_step})...")
-        # 用循环而不是递归避免栈溢出
-        self.train_loop(total_steps=total_steps,
-                        games_per_iteration=games_per_iteration)
+            logger.info(f"   网络: {old_filters}ch/{old_blocks}blocks → "
+                        f"{new_filters}ch/{new_blocks}blocks, SE已关闭")
+            return True
+        except Exception as net_err:
+            logger.warning(f"   网络缩小失败: {net_err}")
+            return False
 
     def stop(self):
         self.running = False
