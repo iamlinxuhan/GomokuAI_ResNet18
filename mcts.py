@@ -206,14 +206,16 @@ class MCTS:
     def _apply_virtual_loss(self, node: MCTSNode):
         """批内选择时给路径节点加虚拟损失，避免多个叶子重复走同一条路。"""
         node.visit_count += 1
-        node.total_value -= self.virtual_loss
+        # 节点价值存储的是子节点行动方视角；对父节点来说价值变差 = 子节点
+        # 自身视角的价值应升高（因为父节点用 -mean_value 评估）
+        node.total_value += self.virtual_loss
         node.mean_value = node.total_value / node.visit_count
 
     def _undo_virtual_loss(self, search_path: List[MCTSNode]):
         """撤销 _select 阶段加的虚拟损失（根节点不加，只处理 path[1:]）。"""
         for node in reversed(search_path[1:]):
             node.visit_count -= 1
-            node.total_value += self.virtual_loss
+            node.total_value -= self.virtual_loss
             node.mean_value = (node.total_value / node.visit_count
                                if node.visit_count > 0 else 0.0)
 
@@ -232,7 +234,9 @@ class MCTS:
 
         for move, child in items:
             # PUCT公式
-            q_value = child.mean_value
+            # child.mean_value 是从“子节点行动方”视角记录的，
+            # 父节点（当前行动方）看到的应是相反数
+            q_value = -child.mean_value
             u_value = self.c_puct * child.prior * sqrt_parent_n / (1 + child.visit_count)
             score = q_value + u_value
 

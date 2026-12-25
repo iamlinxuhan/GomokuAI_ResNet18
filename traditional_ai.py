@@ -48,13 +48,19 @@ _zobrist_table = np.random.randint(0, 2 ** 63, size=(2, BOARD_SIZE, BOARD_SIZE),
 
 
 def _zobrist_hash(board_np: np.ndarray) -> np.uint64:
-    """计算棋盘 Zobrist 哈希值 (board_np: 0=空,1=黑,2=白)"""
+    """计算棋盘 Zobrist 哈希值 (board_np: 0=空,1=黑,2=白)。
+
+    必须与搜索中的增量更新一致：每颗子与随机数做 **XOR**。
+    旧实现用 .sum() 求和，与增量路径的 XOR 口径不一致，导致置换表命中错乱。
+    """
     h = np.uint64(0)
     b1 = (board_np == 1)
     b2 = (board_np == 2)
-    h ^= _zobrist_table[0][b1].sum(dtype=np.uint64) if b1.any() else np.uint64(0)
-    h ^= _zobrist_table[1][b2].sum(dtype=np.uint64) if b2.any() else np.uint64(0)
-    return h
+    if b1.any():
+        h ^= np.bitwise_xor.reduce(_zobrist_table[0][b1])
+    if b2.any():
+        h ^= np.bitwise_xor.reduce(_zobrist_table[1][b2])
+    return np.uint64(h)
 
 
 # ==================== 棋盘格式转换 ====================

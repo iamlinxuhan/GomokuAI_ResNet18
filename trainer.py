@@ -68,217 +68,434 @@ class Experience:
     priority: float = 1.0      # 采样优先级（PER 用）
 
 
+class _SumTree:
+    """优先级线段树：O(log N) 更新与按权重采样。"""
+
+    def __init__(self, capacity: int):
+        n = 1
+        while n < max(1, int(capacity)):
+            n <<= 1
+        self.n = n
+        self.capacity = max(1, int(capacity))
+        self.tree = np.zeros(2 * n, dtype=np.float64)
+
+    def update(self, pos: int, value: float) -> None:
+        pos = int(pos)
+        if pos < 0 or pos >= self.capacity:
+            return
+        i = self.n + pos
+        self.tree[i] = max(0.0, float(value))
+        i >>= 1
+        tree = self.tree
+        while i:
+            tree[i] = tree[i << 1] + tree[(i << 1) | 1]
+            i >>= 1
+
+    def get(self, pos: int) -> float:
+        return float(self.tree[self.n + int(pos)])
+
+    def total(self) -> float:
+        return float(self.tree[1])
+
+    def find(self, value: float) -> int:
+        """返回前缀和第一个大于 value 的叶子位置。"""
+        tree = self.tree
+        total = tree[1]
+        if total <= 0:
+            return -1
+        if value < 0:
+            value = 0.0
+        elif value >= total:
+            value = total * (1.0 - 1e-12)
+        i = 1
+        n = self.n
+        while i < n:
+            left = i << 1
+            if value < tree[left]:
+                i = left
+            else:
+                value -= tree[left]
+                i = left | 1
+        pos = i - n
+        if pos >= self.capacity:
+            return -1
+        return int(pos)
+
+    def rebuild(self, leaf_values: np.ndarray) -> None:
+        """用按位置排列的叶子权重重建整棵树。"""
+        n = self.n
+        self.tree[:] = 0.0
+        if len(leaf_values) > 0:
+            m = min(len(leaf_values), n)
+            self.tree[n:n + m] = leaf_values[:m]
+            if n > 1:
+                i = n >> 1
+                while i >= 1:
+                    self.tree[i:2 * i] = (self.tree[2 * i:4 * i:2] +
+                                          self.tree[2 * i + 1:4 * i:2])
+                    i >>= 1
+
+
+class _BufferView:
+    """把环形存储暴露成按逻辑顺序（旧→新）可索引的只读视图（兼容旧 .buffer 接口）。"""
+
+    def __init__(self, rb: 'ReplayBuffer'):
+        self._rb = rb
+
+    def __len__(self) -> int:
+        return self._rb._size
+
+    def __iter__(self):
+        for i in range(self._rb._size):
+            yield self._rb._get_logical(i)
+
+    def __getitem__(self, idx):
+        if isinstance(idx, slice):
+            return [self._rb._get_logical(i)
+                    for i in range(*idx.indices(self._rb._size))]
+        if idx < 0:
+            idx += self._rb._size
+        if 0 <= idx < self._rb._size:
+            return self._rb._get_logical(int(idx))
+        raise IndexError(idx)
+
+
+_SOURCE_TO_ID = {'self': 0, 'trad': 1, 'human': 2}
+_ID_TO_SOURCE = ['self', 'trad', 'human', 'other']
+
+
 class ReplayBuffer:
     """
-    经验回放池 v2.0 — 支持优先经验回放 (PER)
+    经验回放池 v3.0 — 真正的 Prioritized Experience Replay。
 
-    改进点：
-      - 使用 SumTree 数据结构实现 O(log N) 优先级采样
-      - TD-error 越大的样本被采样概率越高
-      - 新样本获得最大优先级（确保被至少训练一次）
-      - 保持原来的多来源加权采样作为 PER 的补充
+    完整实现：
+      - 环形存储，容量固定，O(log N) SumTree 按优先级加权随机采样；
+      - 有效权重 = 来源采样权重 × priority^alpha，同时满足多来源混合与 PER；
+      - 无放回采样，避免同一批内重复样本；
+      - 返回重要性采样（IS）权重用于损失加权；
+      - 优先级的更新基于**每条样本自己的 TD-error**；
+      - 保存/加载使用 numpy 数组而非 Python 对象，速度与体积大幅改善。
     """
 
     def __init__(self, capacity: int = 2000000, sampling_weights: Dict[str, float] = None,
                  prioritized_alpha: float = 0.6, prioritized_beta: float = 0.4):
-        """
-        Args:
-            capacity: 最大容量
-            sampling_weights: 各来源采样权重
-            prioritized_alpha: PER alpha 参数（0 = 均匀采样, 1 = 完全优先级）
-            prioritized_beta: PER beta 参数（重要性采样权重，0 = 无修正, 1 = 完全修正）
-        """
-        self.capacity = capacity
-        self.buffer: deque = deque(maxlen=capacity)
-        self.lock = threading.Lock()
-        self.sampling_weights = sampling_weights or {'self': 0.6, 'trad': 0.3, 'human': 0.1}
+        self.capacity = max(1, int(capacity))
+        self._store: List[Optional[Experience]] = [None] * self.capacity
+        self._write = 0
+        self._size = 0
+        self.lock = threading.RLock()
+        self.buffer = _BufferView(self)
+        self.sampling_weights = dict(
+            sampling_weights or {'self': 0.6, 'trad': 0.3, 'human': 0.1})
 
-        # PER 参数
-        self.prioritized_alpha = prioritized_alpha
-        self.prioritized_beta = prioritized_beta
-        self._max_priority = 1.0  # 当前最大优先级
+        self.prioritized_alpha = float(prioritized_alpha)
+        self.prioritized_beta = float(prioritized_beta)
+        self._max_priority = 1.0
 
-        # 按来源统计
         self.source_counts: Dict[str, int] = {'self': 0, 'trad': 0, 'human': 0}
+        self._tree = _SumTree(self.capacity)
+
+    # ---- 索引映射（环形缓冲） ----
+
+    def _start_pos(self) -> int:
+        return (self._write - self._size) % self.capacity
+
+    def _logical_to_pos(self, i: int) -> int:
+        return (self._start_pos() + int(i)) % self.capacity
+
+    def _pos_to_logical(self, pos: int) -> int:
+        return (int(pos) - self._start_pos()) % self.capacity
+
+    def _get_logical(self, i: int) -> Optional[Experience]:
+        return self._store[self._logical_to_pos(i)]
+
+    def _weight_of(self, exp: Experience) -> float:
+        sw = float(self.sampling_weights.get(exp.source, 0.0))
+        if sw <= 0.0:
+            return 0.0
+        pr = max(float(exp.priority), 1e-8)
+        if self.prioritized_alpha > 0:
+            return sw * (pr ** self.prioritized_alpha)
+        return sw
+
+    # ---- 写入 ----
+
+    def _append_locked(self, exp: Experience) -> int:
+        pos = self._write
+        if self._size == self.capacity:
+            old = self._store[pos]
+            if old is not None and old.source in self.source_counts:
+                self.source_counts[old.source] -= 1
+        else:
+            self._size += 1
+        self._store[pos] = exp
+        self._write = (pos + 1) % self.capacity
+        if exp.source in self.source_counts:
+            self.source_counts[exp.source] += 1
+        if exp.priority > self._max_priority:
+            self._max_priority = exp.priority
+        self._tree.update(pos, self._weight_of(exp))
+        return pos
 
     def add(self, state: np.ndarray, policy_target: np.ndarray,
             value_target: float, source: str, priority: float = None):
-        """添加经验数据（带优先级）"""
-        if priority is None:
-            priority = self._max_priority  # 新样本给最大优先级
-
-        exp = Experience(
-            state=state.astype(np.float32),
-            policy_target=policy_target.astype(np.float32),
-            value_target=value_target,
-            source=source,
-            priority=priority,
-        )
+        """添加经验数据（带优先级）。"""
         with self.lock:
-            self.buffer.append(exp)
-            if source in self.source_counts:
-                self.source_counts[source] += 1
-            # 更新最大优先级
-            if priority > self._max_priority:
-                self._max_priority = priority
+            if priority is None:
+                priority = self._max_priority
+            exp = Experience(
+                state=np.asarray(state, dtype=np.float32).copy(),
+                policy_target=np.asarray(policy_target, dtype=np.float32).copy(),
+                value_target=float(value_target),
+                source=source,
+                priority=float(priority),
+            )
+            self._append_locked(exp)
 
     def add_batch(self, experiences: List[Tuple[np.ndarray, np.ndarray, float, str]]):
-        """批量添加经验"""
+        """批量添加经验。"""
         with self.lock:
             for state, policy, value, source in experiences:
                 exp = Experience(
-                    state=state.astype(np.float32),
-                    policy_target=policy.astype(np.float32),
-                    value_target=value,
+                    state=np.asarray(state, dtype=np.float32).copy(),
+                    policy_target=np.asarray(policy, dtype=np.float32).copy(),
+                    value_target=float(value),
                     source=source,
                     priority=self._max_priority,
                 )
-                self.buffer.append(exp)
-                if source in self.source_counts:
-                    self.source_counts[source] += 1
+                self._append_locked(exp)
+
+    # ---- PER 工具 ----
 
     def _compute_probs_from_priorities(self, priorities: np.ndarray) -> np.ndarray:
-        """根据优先级计算采样概率"""
+        """根据优先级计算采样概率（alpha=0 时均匀）。"""
+        p = np.asarray(priorities, dtype=np.float64)
+        if p.size == 0:
+            return p
         if self.prioritized_alpha > 0:
-            probs = priorities ** self.prioritized_alpha
+            w = np.maximum(p, 1e-8) ** self.prioritized_alpha
         else:
-            probs = np.ones_like(priorities)
-        probs /= probs.sum()
-        return probs
+            w = np.ones_like(p)
+        s = w.sum()
+        if s <= 0:
+            return np.ones_like(w) / len(w)
+        return w / s
 
     def _compute_is_weights(self, probs: np.ndarray) -> np.ndarray:
-        """计算重要性采样权重"""
-        if self.prioritized_beta >= 1.0:
-            return np.ones_like(probs)
-        n = len(probs)
-        weights = (n * probs) ** (-self.prioritized_beta)
-        weights /= weights.max()  # 归一化到 [0, 1]
-        return weights
+        """重要性采样权重 (N·P(i))^-beta，归一化到最大值为 1。"""
+        p = np.asarray(probs, dtype=np.float64)
+        if p.size == 0:
+            return np.ones(0, dtype=np.float32)
+        if self.prioritized_beta <= 0:
+            return np.ones_like(p, dtype=np.float32)
+        p = np.maximum(p, 1e-12)
+        w = (len(p) * p) ** (-self.prioritized_beta)
+        mx = w.max()
+        if mx > 0:
+            w = w / mx
+        return w.astype(np.float32)
 
     def update_priority(self, indices: List[int], td_errors: List[float]):
-        """更新样本优先级（基于 TD-error）"""
+        """用每条样本的 TD-error 更新优先级。"""
         with self.lock:
             for idx, td_err in zip(indices, td_errors):
-                if 0 <= idx < len(self.buffer):
-                    priority = abs(td_err) + 1e-6  # 避免零优先级
-                    self.buffer[idx].priority = priority
-                    if priority > self._max_priority:
-                        self._max_priority = priority
+                try:
+                    idx = int(idx)
+                except Exception:
+                    continue
+                if not (0 <= idx < self._size):
+                    continue
+                pos = self._logical_to_pos(idx)
+                exp = self._store[pos]
+                if exp is None:
+                    continue
+                priority = abs(float(td_err)) + 1e-6
+                exp.priority = priority
+                if priority > self._max_priority:
+                    self._max_priority = priority
+                self._tree.update(pos, self._weight_of(exp))
 
-    def sample(self, batch_size: int) -> Tuple[np.ndarray, np.ndarray, np.ndarray, List[int]]:
+    def sample_with_weights(self, batch_size: int, beta: float = None
+                            ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, List[int], np.ndarray]:
         """
-        按采样权重 + PER 优先级采样批次数据。
+        按 来源权重 × 优先级^alpha 无放回采样，并返回 IS 权重。
 
         Returns:
-            states: (batch_size, 4, 15, 15)
-            policy_targets: (batch_size, 225)
-            value_targets: (batch_size, 1)
-            indices: 采样索引列表（用于更新优先级）
+            states, policy_targets, value_targets, indices(逻辑索引), weights
         """
+        batch_size = max(0, int(batch_size))
+        beta = self.prioritized_beta if beta is None else float(beta)
         with self.lock:
-            if len(self.buffer) == 0:
-                return (np.zeros((batch_size, 4, 15, 15), dtype=np.float32),
-                        np.zeros((batch_size, 225), dtype=np.float32),
-                        np.zeros((batch_size, 1), dtype=np.float32),
-                        [])
+            n = self._size
+            if n == 0 or batch_size == 0:
+                return (np.zeros((0, 4, 15, 15), dtype=np.float32),
+                        np.zeros((0, 225), dtype=np.float32),
+                        np.zeros((0, 1), dtype=np.float32),
+                        [], np.zeros((0,), dtype=np.float32))
 
-            buf_len = len(self.buffer)
+            total_orig = self._tree.total()
+            selected_pos: List[int] = []
+            selected_weights: List[float] = []
 
-            # ── 多来源加权采样（先按来源分层） ──
-            source_exps: Dict[str, List[Tuple[int, Experience]]] = {}
-            for idx, exp in enumerate(self.buffer):
-                if exp.source not in source_exps:
-                    source_exps[exp.source] = []
-                source_exps[exp.source].append((idx, exp))
-
-            # 按权重分配各来源采样数
-            sampled_indices = []
-            sampled_exps = []
-            total_weight = sum(self.sampling_weights.get(s, 0) for s in source_exps)
-            if total_weight == 0:
-                total_weight = 1.0
-
-            for source, items in source_exps.items():
-                weight = self.sampling_weights.get(source, 0)
-                if weight <= 0:
-                    continue
-                n = max(1, int(batch_size * weight / total_weight))
-                if len(items) >= n:
-                    # PER 优先级采样（在来源内部按优先级排序选 top-n）
-                    if self.prioritized_alpha > 0:
-                        items.sort(key=lambda x: x[1].priority, reverse=True)
-                        selected = items[:n]
-                    else:
-                        selected = random.sample(items, n)
+            if batch_size >= n:
+                # 样本不足：返回全部样本，不重复填充
+                selected_pos = [self._logical_to_pos(i) for i in range(n)]
+                selected_weights = [max(self._tree.get(p), 0.0)
+                                    for p in selected_pos]
+                # 某些来源权重为 0 的样本不参与（保持与采样权重一致）
+                keep = [(p, w) for p, w in zip(selected_pos, selected_weights)
+                        if w > 0]
+                if keep:
+                    selected_pos = [p for p, _ in keep]
+                    selected_weights = [w for _, w in keep]
+                # 若全为 0（例如权重配置异常），退化为均匀
+                if not selected_pos:
+                    selected_pos = [self._logical_to_pos(i) for i in range(n)]
+                    selected_weights = [1.0] * n
+                    total_orig = float(n)
+            else:
+                if total_orig <= 0:
+                    # 没有有效权重：均匀无放回采样
+                    idxs = random.sample(range(n), batch_size)
+                    selected_pos = [self._logical_to_pos(i) for i in idxs]
+                    selected_weights = [1.0] * len(selected_pos)
+                    total_orig = float(len(selected_pos))
                 else:
-                    selected = items
+                    # 无放回：选中后临时把叶子权重置 0，结束后恢复
+                    for _ in range(batch_size):
+                        t = self._tree.total()
+                        if t <= 0:
+                            break
+                        r = random.random() * t
+                        pos = self._tree.find(r)
+                        if pos < 0 or self._store[pos] is None:
+                            break
+                        w = self._tree.get(pos)
+                        if w <= 0:
+                            break
+                        selected_pos.append(pos)
+                        selected_weights.append(w)
+                        self._tree.update(pos, 0.0)
+                    for pos, w in zip(selected_pos, selected_weights):
+                        if pos < len(self._store) and self._store[pos] is not None:
+                            self._tree.update(pos, self._leaf_weight_for_pos(pos, w))
+                    # 若有效来源样本数不足（例如某来源权重为 0），只返回实际选到的
 
-                for idx, exp in selected:
-                    sampled_indices.append(idx)
-                    sampled_exps.append(exp)
+            exps = [self._store[p] for p in selected_pos]
+            m = len(exps)
+            if m == 0:
+                return (np.zeros((0, 4, 15, 15), dtype=np.float32),
+                        np.zeros((0, 225), dtype=np.float32),
+                        np.zeros((0, 1), dtype=np.float32),
+                        [], np.zeros((0,), dtype=np.float32))
 
-            # 如果采样不足，随机补齐
-            while len(sampled_exps) < batch_size and buf_len > 0:
-                idx = random.randrange(buf_len)
-                sampled_indices.append(idx)
-                sampled_exps.append(self.buffer[idx])
+            indices = [self._pos_to_logical(p) for p in selected_pos]
+            if total_orig <= 0:
+                probs = np.ones(m, dtype=np.float64) / max(1, m)
+            else:
+                probs = np.asarray(selected_weights, dtype=np.float64) / total_orig
+            weights = self._compute_is_weights(probs)
 
-            # 截断到 batch_size
-            if len(sampled_exps) > batch_size:
-                combined = list(zip(sampled_indices, sampled_exps))
-                combined = random.sample(combined, batch_size)
-                sampled_indices = [c[0] for c in combined]
-                sampled_exps = [c[1] for c in combined]
+            states = np.stack([exp.state for exp in exps]).astype(np.float32, copy=False)
+            policies = np.stack([exp.policy_target for exp in exps]).astype(np.float32, copy=False)
+            values = np.array([[exp.value_target] for exp in exps], dtype=np.float32)
+            return states, policies, values, indices, weights
 
-            # 组装批次
-            states = np.stack([exp.state for exp in sampled_exps])
-            policy_targets = np.stack([exp.policy_target for exp in sampled_exps])
-            value_targets = np.array([[exp.value_target] for exp in sampled_exps], dtype=np.float32)
+    def _leaf_weight_for_pos(self, pos: int, fallback: float) -> float:
+        exp = self._store[pos] if 0 <= pos < self.capacity else None
+        if exp is None:
+            return fallback
+        w = self._weight_of(exp)
+        return w if w > 0 else fallback
 
-            return states, policy_targets, value_targets, sampled_indices
+    def sample(self, batch_size: int) -> Tuple[np.ndarray, np.ndarray, np.ndarray, List[int]]:
+        """兼容旧接口：返回 (states, policy_targets, value_targets, indices)。"""
+        if self._size == 0:
+            return (np.zeros((batch_size, 4, 15, 15), dtype=np.float32),
+                    np.zeros((batch_size, 225), dtype=np.float32),
+                    np.zeros((batch_size, 1), dtype=np.float32), [])
+        states, policies, values, indices, _weights = self.sample_with_weights(batch_size)
+        return states, policies, values, indices
 
     def __len__(self) -> int:
-        return len(self.buffer)
+        return self._size
 
     def get_stats(self) -> Dict[str, Any]:
-        """获取经验池统计信息"""
         return {
-            'total': len(self.buffer),
+            'total': self._size,
             'source_counts': self.source_counts.copy(),
             'max_priority': self._max_priority,
         }
 
     def save(self, path: str):
-        """保存经验池到文件"""
+        """高速保存：直接存 numpy 数组（不再逐条转 Python list 再 pickle 压缩）。"""
         with self.lock:
-            data = []
-            for exp in self.buffer:
-                data.append({
-                    'state': exp.state.tolist(),
-                    'policy': exp.policy_target.tolist(),
-                    'value': exp.value_target,
-                    'source': exp.source,
-                    'priority': exp.priority,
-                })
-            np.savez_compressed(path, data=np.array(data, dtype=object))
+            n = self._size
+            if n == 0:
+                states = np.zeros((0, 4, 15, 15), dtype=np.uint8)
+                policies = np.zeros((0, 225), dtype=np.float32)
+                values = np.zeros((0,), dtype=np.float32)
+                priorities = np.zeros((0,), dtype=np.float32)
+                sources = np.zeros((0,), dtype='<U16')
+            else:
+                exps = [self._logical_to_pos(i) for i in range(n)]
+                exps = [self._store[p] for p in exps]
+                st = np.stack([exp.state for exp in exps])
+                # 棋盘状态平面是 0/1，uint8 保存可省 4 倍体积；非二值则保留 float32
+                if np.all((st == 0) | (st == 1)):
+                    states = st.astype(np.uint8)
+                else:
+                    states = st.astype(np.float32)
+                policies = np.stack([exp.policy_target for exp in exps]).astype(np.float32)
+                values = np.array([exp.value_target for exp in exps], dtype=np.float32)
+                priorities = np.array([exp.priority for exp in exps], dtype=np.float32)
+                sources = np.array([exp.source for exp in exps], dtype='<U16')
+            with open(path, 'wb') as f:
+                np.savez(f, states=states, policies=policies, values=values,
+                         priorities=priorities, sources=sources)
 
     def load(self, path: str):
-        """从文件加载经验池"""
+        """从文件加载经验池，兼容旧的 object 数组格式。"""
         loaded = np.load(path, allow_pickle=True)
         with self.lock:
-            for item in loaded['data']:
-                exp = Experience(
-                    state=np.array(item['state'], dtype=np.float32),
-                    policy_target=np.array(item['policy'], dtype=np.float32),
-                    value_target=float(item['value']),
-                    source=str(item['source']),
-                    priority=float(item.get('priority', 1.0)),
-                )
-                self.buffer.append(exp)
-                if exp.source in self.source_counts:
-                    self.source_counts[exp.source] += 1
-                if exp.priority > self._max_priority:
-                    self._max_priority = exp.priority
+            new_exps: List[Experience] = []
+            if 'states' in loaded.files and 'policies' in loaded.files:
+                states = loaded['states']
+                policies = loaded['policies']
+                values = loaded['values'] if 'values' in loaded.files else np.zeros(len(states))
+                priorities = (loaded['priorities'] if 'priorities' in loaded.files
+                              else np.ones(len(states)))
+                sources = (loaded['sources'] if 'sources' in loaded.files
+                           else np.array(['self'] * len(states)))
+                for i in range(len(states)):
+                    new_exps.append(Experience(
+                        state=np.asarray(states[i], dtype=np.float32),
+                        policy_target=np.asarray(policies[i], dtype=np.float32),
+                        value_target=float(values[i]),
+                        source=str(sources[i]),
+                        priority=float(priorities[i]),
+                    ))
+            elif 'data' in loaded.files:
+                for item in loaded['data']:
+                    new_exps.append(Experience(
+                        state=np.array(item['state'], dtype=np.float32),
+                        policy_target=np.array(item['policy'], dtype=np.float32),
+                        value_target=float(item['value']),
+                        source=str(item['source']),
+                        priority=float(item.get('priority', 1.0)),
+                    ))
+
+            for exp in new_exps:
+                self._append_locked(exp)
+            if new_exps:
+                # 一次性重建 SumTree，避免逐条更新的重复开销
+                leaves = np.zeros(self.capacity, dtype=np.float64)
+                for i in range(self._size):
+                    pos = self._logical_to_pos(i)
+                    exp = self._store[pos]
+                    if exp is not None:
+                        leaves[pos] = self._weight_of(exp)
+                self._tree.rebuild(leaves)
 
 
 # ============================================================================
@@ -446,6 +663,9 @@ class TraditionalOpponentWorker:
         self.trad_depth = int(self.engine_config.get('max_depth', trad_depth))
         self.last_nn_time = 0.0
         self.last_trad_time = 0.0
+        self.last_winner = 0
+        self.last_nn_player = WHITE
+        self.last_nn_won = False
 
         self.trad_ai = TraditionalAI(
             search_depth=self.trad_depth,
@@ -456,13 +676,15 @@ class TraditionalOpponentWorker:
         logger.info(f"TraditionalOpponentWorker: {profile_summary(self.engine_config)}, "
                     f"引擎={self.trad_ai.backend}, MCTS={mcts_simulations}")
 
-    def play_game(self, nn_as_black: bool = False) -> List[Tuple[np.ndarray, np.ndarray, float, str]]:
+    def play_game(self, nn_as_black: bool = False, eval_mode: bool = False
+                  ) -> List[Tuple[np.ndarray, np.ndarray, float, str]]:
         """
         进行一局神经网络 vs 传统AI对弈。
-        v2.0: 传统AI使用CPU快速搜索，神经网络使用MCTS。
 
         Args:
             nn_as_black: 神经网络是否执黑（默认False=传统AI执黑先手）
+            eval_mode: 评估模式 —— 关闭 Dirichlet 噪声并做确定性选点，
+                       只用于衡量真实棋力，不用于生成训练探索数据。
         Returns:
             List of (state, policy_target, value_target, source)
         """
@@ -483,16 +705,23 @@ class TraditionalOpponentWorker:
             if game.current_player == nn_player:
                 # 神经网络走子（使用MCTS）
                 _t0 = time.perf_counter()
-                action_probs, _ = mcts.search(
-                    game,
-                    temperature=0.5,
-                    add_dirichlet_noise=True,
-                    dirichlet_epsilon=0.1
-                )
+                if eval_mode:
+                    action_probs, _ = mcts.search(
+                        game, temperature=0.1, add_dirichlet_noise=False)
+                    move = get_best_move_from_probs(
+                        action_probs, game, deterministic=True)
+                else:
+                    action_probs, _ = mcts.search(
+                        game,
+                        temperature=0.5,
+                        add_dirichlet_noise=True,
+                        dirichlet_epsilon=0.1
+                    )
+                    move = get_best_move_from_probs(
+                        action_probs, game, deterministic=False)
                 self.last_nn_time += time.perf_counter() - _t0
                 state = game.get_state_planes()
                 game_data.append((state, action_probs, None, 'trad'))
-                move = get_best_move_from_probs(action_probs, game, deterministic=False)
             else:
                 # 传统AI走子（C++ 引擎，毫秒级）
                 _t0 = time.perf_counter()
@@ -509,8 +738,13 @@ class TraditionalOpponentWorker:
             game.make_move(move[0], move[1])
             move_count += 1
 
-        # 填充价值目标
+        # 记录真实胜者与神经网络是否获胜（不能用最后一条价值标签判断）
         result = game.winner if game.winner else 0
+        self.last_winner = result
+        self.last_nn_player = nn_player
+        self.last_nn_won = bool(result != 0 and result == nn_player)
+
+        # 填充价值目标
         filled_data = []
         for i, (state, policy, _, source) in enumerate(game_data):
             if result == 0:
@@ -1064,7 +1298,12 @@ class Trainer:
 
         # ── 学习率调度（v2.0: Cosine Annealing with Warm Restarts） ──
         total_steps = train_cfg.get('total_steps', 500000)
-        warmup_steps = max(1, int(total_steps * 0.05))
+        # 预热步数最多 2000 步（旧版 5% 在 50 万步下要 2.5 万步，太久）
+        warmup_cfg = train_cfg.get('warmup_steps')
+        if warmup_cfg is not None:
+            warmup_steps = max(1, int(warmup_cfg))
+        else:
+            warmup_steps = max(50, min(2000, int(total_steps * 0.01)))
         self.scheduler = optim.lr_scheduler.CosineAnnealingWarmRestarts(
             self.optimizer, T_0=max(1, warmup_steps * 4), T_mult=2, eta_min=lr * 0.01
         )
@@ -1188,6 +1427,16 @@ class Trainer:
                     f"数据增强={'开启' if self.augmentation_enabled else '关闭'}, "
                     f"PER={'开启' if replay_cfg.get('prioritized_alpha', 0) > 0 else '关闭'}")
 
+    def _rebuild_optimizer_and_scheduler(self):
+        """按当前 self.model 的参数重建优化器与学习率调度器。"""
+        from torch import optim
+        self.optimizer = optim.SGD(
+            self.model.parameters(), lr=self.base_lr,
+            momentum=0.9, weight_decay=1e-4)
+        self.scheduler = optim.lr_scheduler.CosineAnnealingWarmRestarts(
+            self.optimizer, T_0=max(1, self.warmup_steps * 4),
+            T_mult=2, eta_min=self.base_lr * 0.01)
+
     def _load_latest_model(self):
         """加载最新模型"""
         model_path = os.path.join(self.model_dir, 'model.pt')
@@ -1198,6 +1447,13 @@ class Trainer:
                 if model.num_filters == self.model.num_filters and \
                    model.num_res_blocks == self.model.num_res_blocks:
                     self.model = model
+                    # 关键修复：优化器必须重新绑定到加载后的模型参数，
+                    # 否则 optimizer.step() 更新的是初始化时那份旧参数。
+                    self._rebuild_optimizer_and_scheduler()
+                    try:
+                        self.best_model.load_state_dict(self.model.state_dict())
+                    except Exception:
+                        pass
                     self.global_step = info.get('step', 0)
                     logger.info(f"加载模型: step={self.global_step}, elo={info.get('elo', '-')}")
                 else:
@@ -1340,22 +1596,22 @@ class Trainer:
             self.replay_buffer.add_batch(data)
             self.total_games_trad += 1
 
-            if data:
-                last_value = data[-1][2]
-                nn_won = (last_value > 0)
-                self.adjuster.record_result(nn_won)
-                if nn_won:
-                    self.total_nn_wins += 1
+            nn_won = bool(getattr(worker, 'last_nn_won', False))
+            self.adjuster.record_result(nn_won)
+            if nn_won:
+                self.total_nn_wins += 1
 
             if self.adjuster.should_adjust():
                 self.adjuster.adjust()
 
     def _train_step(self) -> Dict[str, float]:
         """
-        单步训练（v2.0: PER + 数据增强 + 梯度累积）。
+        单步训练（PER + 数据增强 + 梯度累积）。
 
-        Returns:
-            损失字典
+        修复点：
+          * PER 使用真正的按优先级概率无放回采样与 IS 权重；
+          * 数据增强后按原始样本映射 IS 权重，且不超过 max_train_samples；
+          * 用每条样本自己的 TD-error 更新优先级，而不是整批 loss 一个数。
         """
         min_train_samples = 64
         buf_size = len(self.replay_buffer)
@@ -1365,72 +1621,86 @@ class Trainer:
         self.model.train()
 
         # ── 自适应采样（按显存安全上限裁剪） ──
-        do_aug = self.augmentation_enabled and min(buf_size, self.batch_size) >= 32
+        do_aug = (self.augmentation_enabled
+                  and min(buf_size, self.batch_size) >= 32
+                  and self.max_train_samples >= 16)
         if do_aug:
-            # 增强后最多 max_train_samples 条 → 原始采样数 = 上限 // 8
-            base_limit = max(8, self.max_train_samples // 8)
+            # 增强后样本数 = 8 * base ≤ max_train_samples
+            base_limit = max(1, self.max_train_samples // 8)
             actual_batch = min(buf_size, self.batch_size, base_limit)
         else:
             actual_batch = min(buf_size, self.batch_size, self.max_train_samples)
-        states, policy_targets, value_targets, indices = self.replay_buffer.sample(actual_batch)
-        self._last_sampled_indices = indices
 
-        # ── 数据增强（8倍扩增） ──
+        (states, policy_targets, value_targets,
+         indices, sample_weights) = self.replay_buffer.sample_with_weights(actual_batch)
+        self._last_sampled_indices = indices
+        if len(indices) == 0:
+            return {}
+
+        # ── 数据增强（8倍扩增），权重按同一顺序扩展 ──
         if do_aug:
             states, policy_targets, value_targets = DataAugmentation.augment_batch(
                 states, policy_targets, value_targets
             )
-            if len(states) > self.max_train_samples:
-                sel = np.random.choice(len(states), self.max_train_samples, replace=False)
-                states = states[sel]
-                policy_targets = policy_targets[sel]
-                value_targets = value_targets[sel]
+            sample_weights = np.repeat(sample_weights, 8)[:len(states)]
 
+        batch_total = len(states)
         states = torch.from_numpy(states).to(self.device)
         policy_targets = torch.from_numpy(policy_targets).to(self.device)
         value_targets = torch.from_numpy(value_targets).to(self.device)
+        sample_weights_t = torch.from_numpy(
+            np.asarray(sample_weights, dtype=np.float32)).to(self.device)
 
         # ── 梯度累积 ──
         accumulated_loss = 0.0
         accumulated_policy_loss = 0.0
         accumulated_value_loss = 0.0
+        td_chunks: List[torch.Tensor] = []
 
         # 计算每份大小
-        per_step = max(1, states.shape[0] // self.gradient_accumulation_steps)
+        per_step = (batch_total + self.gradient_accumulation_steps - 1) // self.gradient_accumulation_steps
 
         self.optimizer.zero_grad()
 
         for step_idx in range(self.gradient_accumulation_steps):
             start = step_idx * per_step
-            end = min(start + per_step, states.shape[0])
+            end = min(start + per_step, batch_total)
             if start >= end:
                 break
 
             s = states[start:end]
             p = policy_targets[start:end]
             v = value_targets[start:end]
+            w = sample_weights_t[start:end]
 
             if self.mixed_precision and self.scaler is not None:
                 with autocast('cuda'):
                     policy_logits, values = self.model(s)
-                    policy_loss = F.cross_entropy(policy_logits, p)
-                    value_loss = F.mse_loss(values, v)
-                    total_loss = policy_loss + value_loss
-                    total_loss = total_loss / self.gradient_accumulation_steps
-
+                    p_loss_vec = F.cross_entropy(policy_logits, p, reduction='none').float()
+                    v_loss_vec = F.mse_loss(values.float(), v.float(), reduction='none').reshape(-1)
+                    w_f = w.float()
+                    policy_loss = (p_loss_vec * w_f).mean()
+                    value_loss = (v_loss_vec * w_f).mean()
+                    total_loss = (policy_loss + value_loss) / self.gradient_accumulation_steps
                 self.scaler.scale(total_loss).backward()
             else:
                 policy_logits, values = self.model(s)
-                policy_loss = F.cross_entropy(policy_logits, p)
-                value_loss = F.mse_loss(values, v)
+                p_loss_vec = F.cross_entropy(policy_logits, p, reduction='none').float()
+                v_loss_vec = F.mse_loss(values.float(), v.float(), reduction='none').reshape(-1)
+                w_f = w.float()
+                policy_loss = (p_loss_vec * w_f).mean()
+                value_loss = (v_loss_vec * w_f).mean()
                 total_loss = (policy_loss + value_loss) / self.gradient_accumulation_steps
                 total_loss.backward()
+
+            with torch.no_grad():
+                td_chunks.append((values.detach().float() - v.float()).abs().reshape(-1).cpu())
 
             accumulated_loss += total_loss.item() * self.gradient_accumulation_steps
             accumulated_policy_loss += policy_loss.item()
             accumulated_value_loss += value_loss.item()
 
-        # ── 梯度裁剪 ──
+        # ── 梯度裁剪 / 优化器步进 ──
         if self.mixed_precision and self.scaler is not None:
             self.scaler.unscale_(self.optimizer)
             torch.nn.utils.clip_grad_norm_(self.model.parameters(), max_norm=5.0)
@@ -1450,10 +1720,25 @@ class Trainer:
 
         self.global_step += 1
 
-        # ── 更新 PER 优先级 ──
-        if len(self._last_sampled_indices) > 0:
-            td_errors = [abs(accumulated_value_loss)] * len(self._last_sampled_indices)
-            self.replay_buffer.update_priority(self._last_sampled_indices, td_errors)
+        # ── 更新 PER 优先级（每条样本自己的 TD-error） ──
+        if td_chunks and len(indices) > 0:
+            td_all = torch.cat(td_chunks).numpy()
+            if do_aug:
+                n_base = len(indices)
+                usable = min(len(td_all), n_base * 8)
+                td_all = td_all[:usable]
+                if usable < n_base * 8:
+                    # 异常兜底：按已有数量逐条映射
+                    td_per_base = np.zeros(n_base, dtype=np.float32)
+                    counts = np.zeros(n_base, dtype=np.float32)
+                    for j in range(usable):
+                        bi = j // 8
+                        td_per_base[bi] += td_all[j]
+                        counts[bi] += 1
+                    td_all = np.divide(td_per_base, np.maximum(counts, 1))
+                else:
+                    td_all = td_all.reshape(n_base, 8).mean(axis=1)
+            self.replay_buffer.update_priority(indices, td_all[:len(indices)])
 
         # 日志（每 10 步）
         if self.global_step % 10 == 0:
@@ -1461,8 +1746,10 @@ class Trainer:
                 f"训练步 {self.global_step} | "
                 f"loss={accumulated_loss:.4f} "
                 f"(p={accumulated_policy_loss:.4f}, v={accumulated_value_loss:.4f}) | "
-                f"batch={actual_batch} | buffer={buf_size} | "
-                f"lr={self.optimizer.param_groups[0]['lr']:.6f}"
+                f"batch={batch_total} ({actual_batch}×{'8' if do_aug else '1'}) | "
+                f"buffer={buf_size} | "
+                f"lr={self.optimizer.param_groups[0]['lr']:.6f}, "
+                f"warmup={self.global_step}/{self.warmup_steps}"
             )
 
         return {
@@ -1504,22 +1791,33 @@ class Trainer:
             torch.cuda.empty_cache()
 
     def _evaluate_models(self, num_games: int = 50) -> Dict[str, float]:
-        """评估当前模型 vs 最佳模型"""
+        """评估当前模型 vs 最佳模型（交替执黑/执白，关闭探索噪声，确定性选点）。"""
         wins = 0
         losses = 0
         draws = 0
+        wins_as_black = 0
+        wins_as_white = 0
+        games_as_black = 0
+        games_as_white = 0
 
         for i in range(num_games):
             game = GomokuGame()
             mcts_current = MCTS(model=self.model, num_simulations=200, device=self.device)
             mcts_best = MCTS(model=self.best_model, num_simulations=200, device=self.device)
+            current_as_black = (i % 2 == 0)
+            if current_as_black:
+                games_as_black += 1
+            else:
+                games_as_white += 1
 
             move_count = 0
             while not game.game_over:
                 if game.current_player == BLACK:
-                    action_probs, _ = mcts_current.search(game, temperature=0.1)
+                    mcts = mcts_current if current_as_black else mcts_best
                 else:
-                    action_probs, _ = mcts_best.search(game, temperature=0.1)
+                    mcts = mcts_best if current_as_black else mcts_current
+                action_probs, _ = mcts.search(
+                    game, temperature=0.0, add_dirichlet_noise=False)
                 move = get_best_move_from_probs(action_probs, game, deterministic=True)
                 if move == (-1, -1):
                     break
@@ -1528,15 +1826,28 @@ class Trainer:
                 if move_count > 300:
                     break
 
-            if game.winner == BLACK:
-                wins += 1
-            elif game.winner == WHITE:
-                losses += 1
-            else:
+            if game.winner == 0:
                 draws += 1
+            else:
+                current_won = ((game.winner == BLACK) == current_as_black)
+                if current_won:
+                    wins += 1
+                    if current_as_black:
+                        wins_as_black += 1
+                    else:
+                        wins_as_white += 1
+                else:
+                    losses += 1
 
         win_rate = wins / max(1, num_games)
-        return {'wins': wins, 'losses': losses, 'draws': draws, 'win_rate': win_rate}
+        return {
+            'wins': wins, 'losses': losses, 'draws': draws,
+            'win_rate': win_rate,
+            'wins_as_black': wins_as_black, 'wins_as_white': wins_as_white,
+            'games_as_black': games_as_black, 'games_as_white': games_as_white,
+            'win_rate_black': wins_as_black / max(1, games_as_black),
+            'win_rate_white': wins_as_white / max(1, games_as_white),
+        }
 
     def _auto_evaluate_vs_traditional(self, num_games: int = 100) -> Dict[str, Any]:
         """
@@ -1559,28 +1870,40 @@ class Trainer:
             engine_config=engine_cfg,
         )
 
+        nn_wins_black = 0
+        nn_wins_white = 0
+        games_nn_black = 0
+        games_nn_white = 0
+
         for i in range(num_games):
-            # 评估时传统AI执黑先手
-            nn_as_black = False
+            # 先后手交替，抵消五子棋先手优势；评估时无噪声、确定性选点
+            nn_as_black = (i % 2 == 0)
             if hasattr(worker.trad_ai, 'new_game'):
                 worker.trad_ai.new_game()
 
             t0 = time.time()
-            game_data = worker.play_game(nn_as_black=nn_as_black)
+            worker.play_game(nn_as_black=nn_as_black, eval_mode=True)
             elapsed = time.time() - t0
             total_time += elapsed
 
-            if game_data:
-                last_value = game_data[-1][2]
-                if last_value > 0:
-                    nn_wins += 1
-                elif last_value < 0:
-                    trad_wins += 1
-                else:
-                    draws += 1
-                self.adjuster.record_result(last_value > 0)
+            winner = int(getattr(worker, 'last_winner', 0) or 0)
+            nn_won = bool(getattr(worker, 'last_nn_won', False))
+            if nn_as_black:
+                games_nn_black += 1
+                if nn_won:
+                    nn_wins_black += 1
             else:
+                games_nn_white += 1
+                if nn_won:
+                    nn_wins_white += 1
+
+            if winner == 0:
                 draws += 1
+            elif nn_won:
+                nn_wins += 1
+            else:
+                trad_wins += 1
+            self.adjuster.record_result(nn_won)
 
             if (i + 1) % 10 == 0:
                 wr = nn_wins / (i + 1) if (i + 1) > 0 else 0
@@ -1600,6 +1923,11 @@ class Trainer:
             'trad_wins': trad_wins,
             'draws': draws,
             'nn_win_rate': nn_win_rate,
+            'nn_win_rate_black': nn_wins_black / max(1, games_nn_black),
+            'nn_win_rate_white': nn_wins_white / max(1, games_nn_white),
+            'nn_wins_black': nn_wins_black, 'nn_wins_white': nn_wins_white,
+            'games_nn_black': games_nn_black,
+            'games_nn_white': games_nn_white,
             'total_games': num_games,
             'avg_time_per_game': round(avg_time, 3),
             'trad_depth_before': adjust_info.get('old_depth', self.adjuster.current_depth),
@@ -1612,6 +1940,8 @@ class Trainer:
 
         logger.info(f"自动评估完成: NN胜率={nn_win_rate:.2%} "
                     f"({nn_wins}W/{trad_wins}L/{draws}D) | "
+                    f"执黑 {nn_wins_black}/{games_nn_black} "
+                    f"执白 {nn_wins_white}/{games_nn_white} | "
                     f"传统AI: L{result['trad_level_before']}({result['trad_depth_before']}层)"
                     f"→L{result['trad_level_after']}({result['trad_depth_after']}层) "
                     f"| 平均耗时: {avg_time:.2f}s/局")
@@ -1994,12 +2324,7 @@ class Trainer:
             best.load_state_dict(new_model.state_dict())
             self.best_model = best
 
-            self.optimizer = optim.SGD(
-                self.model.parameters(), lr=self.base_lr,
-                momentum=0.9, weight_decay=1e-4)
-            self.scheduler = optim.lr_scheduler.CosineAnnealingWarmRestarts(
-                self.optimizer, T_0=max(1, self.warmup_steps * 4),
-                T_mult=2, eta_min=self.base_lr * 0.01)
+            self._rebuild_optimizer_and_scheduler()
 
             logger.info(f"   网络: {old_filters}ch/{old_blocks}blocks → "
                         f"{new_filters}ch/{new_blocks}blocks, SE已关闭")
