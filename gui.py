@@ -795,11 +795,8 @@ class TrainingWorker(QThread):
 
             if err_text:
                 self.log.emit(f"❌ 训练错误: {err_text}")
-            elif reason == "completed":
-                step = self.trainer.global_step if self.trainer else "?"
-                self.log.emit(f"✅ 训练完成：已达到设定总步数（step={step}）")
             elif reason == "stopped":
-                self.log.emit("⏹ 训练已停止")
+                self.log.emit("⏹ 训练已手动停止")
             else:
                 self.log.emit(f"训练结束（原因: {reason}）")
         except Exception as exc:  # pragma: no cover
@@ -1063,8 +1060,10 @@ class TrainingConsole(QDialog):
         self.slider_mcts, self.lbl_mcts = self._slider_row(
             grid, 2, "MCTS 模拟次数", 10, 800, default_mcts, 50, str, ticks=100)
         self.slider_steps, self.lbl_steps = self._slider_row(
-            grid, 3, "总训练步数", 10000, 1000000, 500000, 10000, str,
+            grid, 3, "计划步数(不自动停)", 10000, 1000000, 500000, 10000, str,
             ticks=100000)
+        self.slider_steps.setToolTip(
+            "仅用于进度条与学习率调度参考；不会自动停止训练，需手动点击停止训练")
         self.slider_save, self.lbl_save = self._slider_row(
             grid, 4, "自动保存间隔", 1, 60, 5, 1, lambda v: f"{v} 分钟")
         self.slider_eval, self.lbl_eval = self._slider_row(

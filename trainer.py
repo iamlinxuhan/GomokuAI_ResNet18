@@ -2009,7 +2009,8 @@ class Trainer:
             except Exception:
                 pass
 
-        logger.info(f"开始训练循环. 目标: {total_steps} 步. 模式: {self.modes}")
+        logger.info(f"开始训练循环. 计划参考步数: {total_steps}（仅用于进度/学习率调度，"
+                    f"不会自动停止；需手动停止）. 模式: {self.modes}")
         logger.info(f"设备: {self.device}, Batch: {self.batch_size}, "
                     f"有效Batch: {self.effective_batch_size}")
         logger.info(f"自动保存: 每{self.save_interval_minutes}分钟 | "
@@ -2017,8 +2018,11 @@ class Trainer:
         logger.info(f"智能调参: 已启用 | 优先经验回放: 已启用 | "
                     f"数据增强: {'已启用' if self.augmentation_enabled else '已禁用'}")
 
+        self._reached_planned_steps_notified = False
         try:
-            while self.running and self.global_step < total_steps:
+            # 训练只由用户手动停止（或发生不可恢复错误时终止）；
+            # total_steps 只作为进度条与学习率调度的参考，不会自动结束训练。
+            while self.running:
                 if self.paused:
                     time.sleep(1)
                     continue
@@ -2054,6 +2058,13 @@ class Trainer:
                             win_rate=self.adjuster.get_win_rate(),
                             buffer_size=len(self.replay_buffer),
                         )
+
+                        if (self.global_step >= total_steps
+                                and not self._reached_planned_steps_notified):
+                            self._reached_planned_steps_notified = True
+                            logger.info(
+                                f"已达到计划参考步数 {total_steps}（当前 {self.global_step}），"
+                                f"训练不会自动停止，将继续运行直到手动停止")
 
                         # ── 进度日志 ──
                         if self.global_step % 100 == 0:
@@ -2165,12 +2176,8 @@ class Trainer:
 
         finally:
             if self.stop_reason is None:
-                if self.global_step >= total_steps:
-                    self.stop_reason = 'completed'
-                elif not self.running:
-                    self.stop_reason = 'stopped'
-                else:
-                    self.stop_reason = 'stopped'
+                # 循环只会在 self.running 被置为 False（手动停止）时正常退出
+                self.stop_reason = 'stopped'
             try:
                 self._save_checkpoint()
             except Exception as save_err:
