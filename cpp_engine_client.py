@@ -2,10 +2,10 @@
 C++ 五子棋搜索引擎客户端
 ==========================
 
-把 GomokuAI-PyC 中的 C++ 计算核心（``cpp/src``，编译为 15×15 的
+把 GomokuAI（https://github.com/iamlinxuhan/GomokuAI）中的 C++ 计算核心（``cpp/src``，编译为 15×15 的
 ``gomoku_engine_15``）接入本项目。
 
-协议与 PyC 项目一致：本地 TCP 长连接、一行一条 JSON。
+协议与该项目的 C++ 引擎一致：本地 TCP 长连接、一行一条 JSON。
 - ``{"type":"hello"}`` 握手并校验棋盘尺寸；
 - ``{"type":"compute", ...}`` 下发一次搜索请求，难度参数全部由 Python 侧
   随请求下发（C++ 侧不写死难度表），所以可以在不重启进程的情况下动态

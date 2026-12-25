@@ -6,7 +6,7 @@
 ## v2.1 新特性
 
 ### ⚡ 传统 AI 核心切换为 C++ 引擎
-- 接入 GomokuAI-PyC 的 C++ 计算核心（`cpp/src`，15×15 免费规则版本 `gomoku_engine_15`）
+- 接入 [GomokuAI](https://github.com/iamlinxuhan/GomokuAI) 的 C++ 计算核心（`cpp/src`，15×15 免费规则版本 `gomoku_engine_15`）
 - 训练/对弈速度大幅提升，且 C++ 引擎不可用时自动降级到旧 Python 引擎
 - 难度参数（搜索层数 / 时限 / VCF 预算 / 静止搜索层数）随每次请求下发，可实时动态切换
 
