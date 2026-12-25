@@ -709,16 +709,55 @@ class TrainingWorker(QThread):
         self._error: Optional[Exception] = None
 
     def run(self):
+        log_handler = None
         try:
             self.trainer = Trainer(self.config)
             games_per_iter = self.config.get("training", {}).get(
                 "games_per_iteration", 5)
 
+            # 把训练器的重要日志（警告 / 错误 / 评估摘要）转发到 GUI 日志框
+            emit_log = self.log.emit
+            ready = threading.Event()
+            ready.set()
+
+            class _Bridge(logging.Handler):
+                _KEYS = ("自动评估", "训练已停止", "恢复训练", "难度", "OOM",
+                         "保存", "评估完成", "异常", "错误")
+
+                def emit(self, record):
+                    try:
+                        if record.levelno < logging.WARNING:
+                            msg = record.getMessage()
+                            if not any(k in msg for k in self._KEYS):
+                                return
+                            text = msg
+                        else:
+                            text = record.getMessage()
+                        ready.wait(timeout=1.0)
+                        emit_log(("⚠️ " if record.levelno == logging.WARNING
+                                  else "❌ " if record.levelno >= logging.ERROR
+                                  else "") + text)
+                    except Exception:
+                        pass
+
+            log_handler = _Bridge(level=logging.INFO)
+            trainer_logger = logging.getLogger("trainer")
+            old_level = trainer_logger.level
+            if trainer_logger.level == logging.NOTSET or trainer_logger.level > logging.INFO:
+                trainer_logger.setLevel(logging.INFO)
+            trainer_logger.addHandler(log_handler)
+
             def _train():
                 try:
                     self.trainer.train_loop(games_per_iteration=games_per_iter)
+                except KeyboardInterrupt:
+                    self.trainer.stop_reason = "stopped"
                 except Exception as exc:  # pragma: no cover
                     self._error = exc
+                    if not self.trainer.stop_reason:
+                        self.trainer.stop_reason = f"error: {exc}"
+                    if not self.trainer.last_error:
+                        self.trainer.last_error = str(exc)
 
             bg = threading.Thread(target=_train, daemon=True)
             bg.start()
@@ -745,12 +784,32 @@ class TrainingWorker(QThread):
             bg.join(timeout=5)
             if self.trainer:
                 self.status.emit(self.trainer.get_status())
-            if self._error:
-                self.log.emit(f"❌ 训练错误: {self._error}")
+
+            reason = getattr(self.trainer, "stop_reason", None) if self.trainer else None
+            err_text = None
+            if self._error is not None:
+                err_text = str(self._error)
+            elif reason and str(reason).startswith("error"):
+                err_text = (getattr(self.trainer, "last_error", None)
+                            or str(reason)[len("error:"):].strip())
+
+            if err_text:
+                self.log.emit(f"❌ 训练错误: {err_text}")
+            elif reason == "completed":
+                step = self.trainer.global_step if self.trainer else "?"
+                self.log.emit(f"✅ 训练完成：已达到设定总步数（step={step}）")
+            elif reason == "stopped":
+                self.log.emit("⏹ 训练已停止")
             else:
-                self.log.emit("训练正常完成")
+                self.log.emit(f"训练结束（原因: {reason}）")
         except Exception as exc:  # pragma: no cover
             self.log.emit(f"❌ 训练错误: {exc}")
+        finally:
+            if log_handler is not None:
+                try:
+                    logging.getLogger("trainer").removeHandler(log_handler)
+                except Exception:
+                    pass
 
     # ---- 控制 ----
     def stop(self):
@@ -1573,6 +1632,7 @@ class TrainingConsole(QDialog):
         self.worker = TrainingWorker(config)
         self.worker.status.connect(self._update_status)
         self.worker.log.connect(self._append_log)
+        self.worker.finished.connect(self._on_worker_finished)
         self.worker.start()
 
         self.btn_start.setEnabled(False)
@@ -1618,6 +1678,15 @@ class TrainingConsole(QDialog):
 
         main_window = self.parent()
         if main_window:
+            main_window.show()
+
+    def _on_worker_finished(self):
+        self.btn_start.setEnabled(True)
+        self.btn_pause.setEnabled(False)
+        self.btn_stop.setEnabled(False)
+        self.btn_pause.setText("暂停")
+        main_window = self.parent()
+        if main_window and not main_window.isVisible():
             main_window.show()
 
     def _save_checkpoint(self):
@@ -1746,6 +1815,12 @@ class TrainingConsole(QDialog):
     # ---------------- 关闭 ----------------
 
     def closeEvent(self, event):
+        if self.worker is not None and self.worker.isRunning():
+            event.ignore()
+            self._append_log("训练仍在进行：如要结束训练，请先点击“停止训练”")
+            self.show()
+            self.raise_()
+            return
         unregister_listener(self._on_theme_changed)
         main_window = self.parent()
         if main_window and not main_window.isVisible():

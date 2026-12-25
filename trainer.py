@@ -1391,6 +1391,8 @@ class Trainer:
         self.total_nn_wins = 0
         self.running = False
         self.paused = False
+        self.stop_reason: Optional[str] = None
+        self.last_error: Optional[str] = None
 
         # 训练历史记录
         self.loss_history: List[Dict] = []
@@ -1990,6 +1992,8 @@ class Trainer:
 
         self.running = True
         self.paused = False
+        self.stop_reason = None
+        self.last_error = None
         start_time = time.time()
         last_save_time = start_time
         last_eval_time = start_time
@@ -2119,6 +2123,7 @@ class Trainer:
 
                 except KeyboardInterrupt:
                     logger.info("训练被用户中断")
+                    self.stop_reason = 'stopped'
                     break
                 except RuntimeError as exc:
                     msg = str(exc)
@@ -2127,11 +2132,15 @@ class Trainer:
                     else:
                         logger.error(f"训练错误 (step={self.global_step}): {msg}",
                                      exc_info=True)
-                        break
+                        self.stop_reason = f'error: {msg}'
+                        self.last_error = msg
+                        raise
                 except Exception as exc:
                     logger.error(f"训练错误 (step={self.global_step}): {exc}",
                                  exc_info=True)
-                    break
+                    self.stop_reason = f'error: {exc}'
+                    self.last_error = str(exc)
+                    raise
 
                 if oom_error is not None:
                     # 注意：此时 except 块已结束，异常 traceback 释放，
@@ -2143,8 +2152,11 @@ class Trainer:
                         f"⚠️ 训练显存不足 (step={self.global_step})，"
                         f"清理显存并降级后重试")
                     if not self._handle_oom(total_steps, games_per_iteration):
-                        logger.error(f"❌ OOM 恢复失败（已尝试 {self._oom_count} 次），训练终止")
-                        break
+                        msg = f"OOM 恢复失败（已尝试 {self._oom_count} 次）"
+                        logger.error(f"❌ {msg}，训练终止")
+                        self.stop_reason = f'error: {msg}'
+                        self.last_error = msg
+                        raise RuntimeError(msg)
                     gc.collect()
                     if self.device.type == 'cuda':
                         torch.cuda.empty_cache()
@@ -2152,8 +2164,18 @@ class Trainer:
                     continue
 
         finally:
-            self._save_checkpoint()
-            logger.info(f"训练已停止 (step={self.global_step})")
+            if self.stop_reason is None:
+                if self.global_step >= total_steps:
+                    self.stop_reason = 'completed'
+                elif not self.running:
+                    self.stop_reason = 'stopped'
+                else:
+                    self.stop_reason = 'stopped'
+            try:
+                self._save_checkpoint()
+            except Exception as save_err:
+                logger.error(f"保存检查点失败: {save_err}", exc_info=True)
+            logger.info(f"训练已停止 (step={self.global_step}, 原因={self.stop_reason})")
 
     def _try_restore_params(self):
         """
@@ -2385,6 +2407,8 @@ class Trainer:
             'global_step': self.global_step,
             'running': self.running,
             'paused': self.paused,
+            'stop_reason': self.stop_reason,
+            'last_error': self.last_error,
             'buffer_size': len(self.replay_buffer),
             'buffer_stats': self.replay_buffer.get_stats(),
             'total_games_self': self.total_games_self,
