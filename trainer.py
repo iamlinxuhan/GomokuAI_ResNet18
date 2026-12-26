@@ -812,6 +812,15 @@ class AutoDifficultyAdjuster:
         self.current_level = max(self.min_level, min(self.max_level, int(level)))
         self.current_depth = self.current_level
 
+    def reset_to(self, level: int):
+        """阶段切换用：重置到指定等级并清空胜率窗口与计数。"""
+        self._set_level(level)
+        self.recent_results.clear()
+        self.games_since_adjust = 0
+        self._consecutive_over = 0
+        self._consecutive_under = 0
+        self._floor_warned = False
+
     def record_result(self, nn_won: bool):
         self.recent_results.append(1 if nn_won else 0)
         self.games_since_adjust += 1
@@ -1001,12 +1010,17 @@ class AutoParameterController:
                  initial_temperature: float = 1.5,
                  temperature_min: float = 0.1,
                  hardware_config: dict = None,
-                 eval_interval_games: int = 100):
+                 eval_interval_games: int = 100,
+                 initial_games: int = 5,
+                 auto_adjust_mcts: bool = False,
+                 auto_adjust_games: bool = False):
         # 如果提供了硬件配置，使用硬件推荐值
         if hardware_config:
             training_cfg = hardware_config.get('training', {})
-            initial_mcts = min(initial_mcts, training_cfg.get('num_mcts_simulations', initial_mcts))
-            mcts_range = (100, max(400, training_cfg.get('num_mcts_simulations', 400) * 2))
+            configured_mcts = max(1, int(training_cfg.get('num_mcts_simulations', initial_mcts)))
+            initial_mcts = min(initial_mcts, configured_mcts)
+            # 下限不超过用户设置值：否则 Phase1 的 60~80 会被自动控制器硬抬到 100
+            mcts_range = (min(100, configured_mcts), max(400, configured_mcts * 2))
 
         self.mcts_simulations = initial_mcts
         self.mcts_range = mcts_range
@@ -1016,8 +1030,12 @@ class AutoParameterController:
         self.dirichlet_epsilon_min = 0.05
         self.dirichlet_alpha = 0.03
         self.c_puct = 2.5
-        self.games_per_iteration = 5
+        self.games_per_iteration = max(1, int(initial_games))
         self.temperature_cutoff = 15
+        # 默认尊重用户在 GUI / 配置中指定的 MCTS 与每轮对弈局数，不自动改写；
+        # 需要旧的自动调节行为时可在配置里显式打开。
+        self.auto_adjust_mcts = bool(auto_adjust_mcts)
+        self.auto_adjust_games = bool(auto_adjust_games)
 
         # 统计追踪
         self.recent_losses: deque = deque(maxlen=500)
@@ -1104,25 +1122,27 @@ class AutoParameterController:
             if 'policy_loss' in loss_info:
                 self.recent_policy_losses.append(loss_info['policy_loss'])
 
-        # ── 5. MCTS 模拟次数 ──
-        if global_step - self.last_mcts_adjust_step >= self.mcts_adjust_cooldown:
+        # ── 5. MCTS 模拟次数（默认保持用户设定值） ──
+        if (self.auto_adjust_mcts
+                and global_step - self.last_mcts_adjust_step >= self.mcts_adjust_cooldown):
             self._adjust_mcts(global_step)
             self.last_mcts_adjust_step = global_step
 
         # ── 6. PUCT 探索常数 ──
         self._adjust_puct()
 
-        # ── 7. 每轮对弈局数：经验池小时少生成快出训练数据 ──
-        if buffer_size < 1000:
-            self.games_per_iteration = 1
-        elif buffer_size < 5000:
-            self.games_per_iteration = 2
-        elif buffer_size > 200000:
-            self.games_per_iteration = 2
-        elif buffer_size > 100000:
-            self.games_per_iteration = 3
-        else:
-            self.games_per_iteration = 4
+        # ── 7. 每轮对弈局数（默认保持用户设定值） ──
+        if self.auto_adjust_games:
+            if buffer_size < 1000:
+                self.games_per_iteration = 1
+            elif buffer_size < 5000:
+                self.games_per_iteration = 2
+            elif buffer_size > 200000:
+                self.games_per_iteration = 2
+            elif buffer_size > 100000:
+                self.games_per_iteration = 3
+            else:
+                self.games_per_iteration = 4
 
         # ── 8. 停滞检测：如果 loss 长时间不下降，临时增加探索 ──
         self._detect_stagnation()
@@ -1316,7 +1336,7 @@ class Trainer:
 
         # ── 经验回放池 v2.0（PER 支持） ──
         replay_cfg = config.get('training', {}).get('replay_buffer', {})
-        capacity = replay_cfg.get('capacity', 2000000)
+        capacity = replay_cfg.get('capacity', 500000)
         sampling_weights = replay_cfg.get('sampling_weights',
                                            {'self': 0.6, 'trad': 0.3, 'human': 0.1})
         self.replay_buffer = ReplayBuffer(
@@ -1375,12 +1395,16 @@ class Trainer:
 
         # ── 智能参数自动调控器 v2.0（传入硬件配置） ──
         self.auto_params = AutoParameterController(
-            initial_mcts=min(200, self.num_mcts_simulations),
-            mcts_range=(100, max(400, self.num_mcts_simulations * 2)),
+            initial_mcts=max(1, int(self.num_mcts_simulations)),
+            mcts_range=(min(100, max(10, int(self.num_mcts_simulations))),
+                        max(400, self.num_mcts_simulations * 2)),
             initial_temperature=1.5,
             temperature_min=0.1,
             hardware_config=config,
             eval_interval_games=self.auto_eval_games,
+            initial_games=train_cfg.get('games_per_iteration', 5),
+            auto_adjust_mcts=train_cfg.get('auto_adjust_mcts', False),
+            auto_adjust_games=train_cfg.get('auto_adjust_games', False),
         )
 
         # ── 训练状态 ──
@@ -1397,6 +1421,7 @@ class Trainer:
         # 训练历史记录
         self.loss_history: List[Dict] = []
         self.win_rate_history: List[Dict] = []
+        self._round_split_toggle = 0
         # 训练过程中每一局 NN vs 传统AI 的滚动胜率（用于监控页实时曲线）
         self.trad_win_rate_history: List[Dict] = []
         self._trad_hist_point = 0
@@ -1472,17 +1497,34 @@ class Trainer:
             try:
                 state = torch.load(state_path, map_location=self.device)
                 self.global_step = state.get('step', self.global_step)
-                if state.get('optimizer_state_dict'):
+                saved_base_lr = state.get('base_lr')
+                lr_changed = (saved_base_lr is not None
+                              and abs(float(saved_base_lr) - float(self.base_lr)) > 1e-12)
+                if lr_changed:
+                    logger.info(f"检测到学习率变化: {saved_base_lr} → {self.base_lr}，"
+                                f"重置优化器状态并应用新学习率")
+                    self._rebuild_optimizer_and_scheduler()
+                    if self.optimizer.param_groups:
+                        self.optimizer.param_groups[0]['lr'] = self.base_lr
+                elif state.get('optimizer_state_dict'):
                     try:
                         self.optimizer.load_state_dict(state['optimizer_state_dict'])
                     except Exception as opt_err:
                         logger.warning(f"优化器状态加载失败（网络结构可能已改变）: {opt_err}")
-                # 注意：auto_params 不从旧状态恢复——用户通过GUI滑条设置的初始值优先
-                # 自动调参控制器会在训练过程中根据最新情况重新调整参数
+                # 传统AI难度状态：若阶段配置改变了 initial_depth，则按新初始层数重置；
+                # 否则恢复上次保存的当前等级。
                 if state.get('trad_adjuster'):
-                    self.adjuster.load_state_dict(state['trad_adjuster'])
-                    logger.info(f"恢复传统AI难度: "
-                                f"{profile_summary(self.adjuster.get_engine_config())}")
+                    saved_initial = state.get('trad_initial_depth')
+                    if (saved_initial is not None
+                            and int(saved_initial) != int(self.trad_depth)):
+                        self.adjuster.reset_to(self.trad_depth)
+                        logger.info(
+                            f"检测到传统AI初始层数变化: {saved_initial} → {self.trad_depth}，"
+                            f"按新初始层数重启难度调节")
+                    else:
+                        self.adjuster.load_state_dict(state['trad_adjuster'])
+                        logger.info(f"恢复传统AI难度: "
+                                    f"{profile_summary(self.adjuster.get_engine_config())}")
                 logger.info(f"加载训练状态: step={self.global_step}")
                 self.total_games_self = state.get('total_games_self', 0)
                 self.total_games_trad = state.get('total_games_trad', 0)
@@ -1542,6 +1584,8 @@ class Trainer:
                 'elo_best': self.elo_system.get_elo('best'),
                 'trad_adjuster': self.adjuster.state_dict(),
                 'trad_win_rate_history': self.trad_win_rate_history[-300:],
+                'trad_initial_depth': int(self.trad_depth),
+                'base_lr': float(self.base_lr),
             }, state_tmp)
             os.replace(state_tmp, state_path)
         except Exception:
@@ -1554,6 +1598,30 @@ class Trainer:
             self.replay_buffer.save(buf_path)
         except Exception as e:
             logger.warning(f"经验池保存失败: {e}")
+
+    def _split_round_games(self, total_games: int):
+        """把“每轮对弈局数”按采样权重拆分给 self / trad（总数 = 配置值）。"""
+        total = max(0, int(total_games))
+        has_self = 'self' in self.modes
+        has_trad = 'trad' in self.modes
+        if total == 0:
+            return 0, 0
+        if has_self and not has_trad:
+            return total, 0
+        if has_trad and not has_self:
+            return 0, total
+        if not has_self and not has_trad:
+            return 0, 0
+        if total == 1:
+            self._round_split_toggle = 1 - self._round_split_toggle
+            return (1, 0) if self._round_split_toggle == 0 else (0, 1)
+        ws = max(0.0, float(self.replay_buffer.sampling_weights.get('self', 1.0)))
+        wt = max(0.0, float(self.replay_buffer.sampling_weights.get('trad', 1.0)))
+        if ws + wt <= 0:
+            ws = wt = 1.0
+        self_n = int(round(total * ws / (ws + wt)))
+        self_n = max(1, min(total - 1, self_n))
+        return self_n, total - self_n
 
     def _generate_self_play_data(self, num_games: int = 1):
         """生成自我对弈数据（使用智能调控参数）"""
@@ -1603,7 +1671,9 @@ class Trainer:
     def _generate_traditional_data(self, num_games: int = 1):
         """生成传统AI对抗数据（C++ 引擎，按动态难度配置搜索）"""
         engine_cfg = self.adjuster.get_engine_config()
-        train_mcts = min(50, self.num_mcts_simulations)
+        ap = self.auto_params.get_params()
+        # 与自对弈使用同一套当前 MCTS 次数，不再硬编码 min(50, ...)
+        train_mcts = max(1, int(ap.mcts_simulations))
         worker = TraditionalOpponentWorker(
             model=self.model,
             trad_depth=engine_cfg['max_depth'],
@@ -1893,10 +1963,11 @@ class Trainer:
         draws = 0
         total_time = 0.0
 
+        eval_mcts = max(1, int(self.auto_params.get_params().mcts_simulations))
         worker = TraditionalOpponentWorker(
             model=self.model,
             trad_depth=engine_cfg['max_depth'],
-            mcts_simulations=min(200, self.num_mcts_simulations),
+            mcts_simulations=eval_mcts,
             device=self.device,
             engine_config=engine_cfg,
         )
@@ -2031,23 +2102,24 @@ class Trainer:
                 try:
                         # ── 获取智能调控参数 ──
                         ap = self.auto_params.get_params()
-                        # 优先使用 OOM 自适应值（可能被降级或恢复），其次用滑条值
+                        # 每轮总对局数：保持用户设定值（仅 OOM 降级时才由自适应值接管）
                         if self._oom_count > 0:
-                            auto_games = min(self._auto_games_current, ap.games_per_iteration)
+                            auto_games = self._auto_games_current
                         elif games_per_iteration is not None:
-                            auto_games = min(games_per_iteration, ap.games_per_iteration)
+                            auto_games = games_per_iteration
                         else:
                             auto_games = ap.games_per_iteration
 
                         # ── 生成训练数据 + 立即训练（边生成边训练，图表实时更新） ──
                         min_train = 64
+                        self_n, trad_n = self._split_round_games(auto_games)
 
-                        if 'self' in self.modes:
-                            self._generate_self_play_data(auto_games)
+                        if 'self' in self.modes and self_n > 0:
+                            self._generate_self_play_data(self_n)
                             self._train_immediately(min_train)
 
-                        if 'trad' in self.modes:
-                            self._generate_traditional_data(auto_games)
+                        if 'trad' in self.modes and trad_n > 0:
+                            self._generate_traditional_data(trad_n)
                             self._train_immediately(min_train)
 
                         # ── 智能参数更新 ──

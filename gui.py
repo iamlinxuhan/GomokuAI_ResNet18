@@ -590,16 +590,18 @@ class MoveWorker(QThread):
 
     def __init__(self, model: GomokuNet, game: GomokuGame,
                  simulations: int = 400, device: torch.device = None,
-                 add_dirichlet_noise: bool = False, temperature: float = 0.0):
+                 add_dirichlet_noise: bool = False, temperature: float = 0.0,
+                 deterministic: bool = True):
         super().__init__()
         self.model = model
         self.game = game.clone()
         self.simulations = simulations
         self.device = device or torch.device("cpu")
-        # 普通对局默认不做探索噪声：人机对弈要反映模型真实棋力。
-        # 仅 AI vs AI 演示可显式开启噪声避免每局完全一样。
+        # 普通对局默认不做探索噪声且确定性选点：人机对弈反映真实棋力。
+        # AI vs AI 演示则按访问分布采样，避免每局完全一模一样。
         self.add_dirichlet_noise = bool(add_dirichlet_noise)
         self.temperature = float(temperature)
+        self.deterministic = bool(deterministic)
 
     def run(self):
         try:
@@ -608,8 +610,8 @@ class MoveWorker(QThread):
             probs, _ = mcts.search(
                 self.game, temperature=self.temperature,
                 add_dirichlet_noise=self.add_dirichlet_noise)
-            move = get_best_move_from_probs(probs, self.game,
-                                            deterministic=True)
+            move = get_best_move_from_probs(
+                probs, self.game, deterministic=self.deterministic)
             if move and move != (-1, -1):
                 self.moveReady.emit(move[0], move[1])
         except Exception as exc:  # pragma: no cover
@@ -646,10 +648,10 @@ class SelfPlayWorker(QThread):
             game_data = []
 
             while not game.game_over:
-                probs, _ = mcts.search(game, temperature=0.1,
+                probs, _ = mcts.search(game, temperature=1.0,
                                        add_dirichlet_noise=True)
                 game_data.append((game.get_state_planes(), probs, None, "self"))
-                move = get_best_move_from_probs(probs, game, deterministic=True)
+                move = get_best_move_from_probs(probs, game, deterministic=False)
                 if move == (-1, -1):
                     break
                 game.make_move(move[0], move[1])
@@ -1067,12 +1069,36 @@ class TrainingConsole(QDialog):
         self.slider_save, self.lbl_save = self._slider_row(
             grid, 4, "自动保存间隔", 1, 60, 5, 1, lambda v: f"{v} 分钟")
         self.slider_eval, self.lbl_eval = self._slider_row(
-            grid, 5, "自动调参局数", 10, 200, 100, 10, lambda v: f"{v} 局",
+            grid, 5, "周期评估局数", 10, 200, 20, 10, lambda v: f"{v} 局",
             ticks=20)
+        self.slider_eval.setToolTip("每隔一段时间评估 NN vs 传统AI 时跑的局数")
         self.slider_trad_depth, self.lbl_trad_depth = self._slider_row(
             grid, 6, "传统AI初始层数", 1, 16, default_trad_depth, 1, str, ticks=1)
+        self.slider_trad_depth.setToolTip(
+            "仅起跑/阶段切换时生效：若与上次保存的初始层数不同，会重置难度等级")
         self.slider_games, self.lbl_games = self._slider_row(
-            grid, 7, "每轮对弈局数", 1, 20, 5, 1, str, ticks=2)
+            grid, 7, "每轮对弈局数", 1, 20, 4, 1, str, ticks=2)
+        self.slider_games.setToolTip(
+            "每轮 self+trad 合计生成的对局总数，按采样权重拆分，固定不被自动改写")
+        hw_trad = hw_train.get("traditional", {}) if isinstance(hw_train, dict) else {}
+        default_min_samples = max(10, min(100, int(hw_trad.get("min_samples", 20))))
+        default_games_adjust = max(1, min(50, int(hw_trad.get("games_per_adjust", 10))))
+        default_window = max(20, min(500, int(hw_trad.get("win_rate_window", 100))))
+        self.slider_min_samples, self.lbl_min_samples = self._slider_row(
+            grid, 8, "难度最少样本数", 10, 100, default_min_samples, 5,
+            lambda v: f"{v} 局", ticks=10)
+        self.slider_games_adjust, self.lbl_games_adjust = self._slider_row(
+            grid, 9, "难度调整间隔", 1, 50, default_games_adjust, 1,
+            lambda v: f"{v} 局", ticks=5)
+        self.slider_window, self.lbl_window = self._slider_row(
+            grid, 10, "难度胜率窗口", 20, 500, default_window, 20,
+            lambda v: f"{v} 局", ticks=50)
+        default_capacity = 500000
+        self.slider_capacity, self.lbl_capacity = self._slider_row(
+            grid, 11, "经验池容量", 50000, 2000000, default_capacity, 50000,
+            lambda v: f"{v // 1000}k", ticks=250000)
+        self.slider_capacity.setToolTip(
+            "经验池最大条目数；2M 条约占 9GB 内存，6GB 显卡/16GB 机器建议 300k~600k")
         layout.addWidget(param_group)
 
         # 采样权重
@@ -1591,7 +1617,7 @@ class TrainingConsole(QDialog):
                     "mcts_simulations": self.slider_mcts.value(),
                 },
                 "replay_buffer": {
-                    "capacity": 2000000,
+                    "capacity": self.slider_capacity.value(),
                     "prioritized_alpha": 0.6,
                     "prioritized_beta": 0.4,
                     "sampling_weights": {"self": w_self, "trad": w_trad,
@@ -1605,11 +1631,11 @@ class TrainingConsole(QDialog):
                 "traditional": {
                     "initial_depth": self.slider_trad_depth.value(),
                     "depth_range": [1, 16],
-                    "games_per_adjust": 10,
+                    "games_per_adjust": self.slider_games_adjust.value(),
                     "target_win_rate": 0.40,
                     "upper_margin": 0.08,
-                    "min_samples": 20,
-                    "win_rate_window": 100,
+                    "min_samples": self.slider_min_samples.value(),
+                    "win_rate_window": self.slider_window.value(),
                     "adjust_step": 1,
                 },
                 "human": {
@@ -1653,7 +1679,13 @@ class TrainingConsole(QDialog):
             f"学习率: {self.slider_lr.value() / 100000:.5f} | "
             f"批量: {self.slider_batch.value()} (增强后上限 512) | "
             f"自动保存: 每{self.slider_save.value()}分钟")
-        self._append_log(f"自动调参: 每{self.slider_eval.value()}局评估")
+        self._append_log(
+            f"周期评估: 每{self.slider_eval.value()}局 | "
+            f"难度参数: 最少{self.slider_min_samples.value()}局样本 / "
+            f"每{self.slider_games_adjust.value()}局调整 / "
+            f"窗口{self.slider_window.value()}局 | "
+            f"每轮合计{self.slider_games.value()}局 | "
+            f"经验池{self.slider_capacity.value() // 1000}k")
 
     def _pause_training(self):
         if not self.worker or not self.worker.trainer:
@@ -1685,8 +1717,16 @@ class TrainingConsole(QDialog):
         self.btn_stop.setEnabled(False)
         self.btn_pause.setText("暂停")
         main_window = self.parent()
-        if main_window and not main_window.isVisible():
-            main_window.show()
+        if main_window is not None:
+            # 训练结束后主窗口模型还是启动时的旧模型：重新加载刚保存的模型
+            if hasattr(main_window, "_load_model"):
+                try:
+                    main_window._load_model()
+                    self._append_log("主窗口已重新加载最新训练模型")
+                except Exception as exc:
+                    logger.warning(f"主窗口重新加载模型失败: {exc}")
+            if not main_window.isVisible():
+                main_window.show()
 
     def _save_checkpoint(self):
         if self.worker and self.worker.trainer:
@@ -1768,8 +1808,12 @@ class TrainingConsole(QDialog):
                 train.get("learning_rate", 0.00125) * 100000)))
             self.slider_batch.setValue(int(train.get("batch_size", 64)))
             self.slider_mcts.setValue(int(train.get("num_mcts_simulations", 50)))
-            self.slider_trad_depth.setValue(int(
-                train.get("traditional", {}).get("initial_depth", 1)))
+            trad_hw = train.get("traditional", {})
+            self.slider_trad_depth.setValue(int(trad_hw.get("initial_depth", 1)))
+            self.slider_min_samples.setValue(int(trad_hw.get("min_samples", 20)))
+            self.slider_games_adjust.setValue(int(trad_hw.get("games_per_adjust", 10)))
+            self.slider_window.setValue(int(trad_hw.get("win_rate_window", 100)))
+            self.slider_eval.setValue(int(train.get("auto_eval_games", 20)))
             cpu_threads = self.auto_config.get("hardware", {}).get(
                 "cpu_threads", 8)
             self.slider_games.setValue(max(2, min(10, cpu_threads // 4)))
@@ -2283,7 +2327,8 @@ class MainWindow(QMainWindow):
             model=self.model, game=self.board.game,
             simulations=self.simulations, device=self.device,
             add_dirichlet_noise=demo_noise,
-            temperature=0.1 if demo_noise else 0.0)
+            temperature=1.0 if demo_noise else 0.0,
+            deterministic=not demo_noise)
         self.move_worker.moveReady.connect(self._on_ai_move)
         self.move_worker.failed.connect(self._on_ai_failed)
         self.move_worker.finished.connect(self._on_ai_finished)
