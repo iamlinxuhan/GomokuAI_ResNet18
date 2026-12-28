@@ -1,0 +1,4 @@
+# Preserve the exact bytes used for the published command file and checksum list.
+Get-GomokuAuto.cmd -text
+SHA256SUMS.txt text eol=lf
+README.md text eol=lf
