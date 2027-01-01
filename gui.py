@@ -2091,6 +2091,11 @@ class MainWindow(QMainWindow):
         self.btn_training_panel.setToolTip("打开训练监控面板 (Ctrl+Shift+T)")
         self.btn_training_panel.clicked.connect(self._open_training_panel)
         ctrl_layout.addWidget(self.btn_training_panel, 1, 1)
+
+        self.btn_status_monitor = QPushButton("状态监控")
+        self.btn_status_monitor.setToolTip("打开只读训练状态监控窗口（可同时运行后台训练）")
+        self.btn_status_monitor.clicked.connect(self._open_status_monitor)
+        ctrl_layout.addWidget(self.btn_status_monitor, 2, 0, 1, 2)
         side_layout.addWidget(ctrl_group)
 
         # 棋谱
@@ -2451,6 +2456,25 @@ class MainWindow(QMainWindow):
         panel = TrainingConsole(self)
         panel.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
         panel.show()
+
+    def _open_status_monitor(self):
+        """打开只读训练状态监控窗口（不干扰后台训练进程）。"""
+        try:
+            from training_monitor import MonitorWindow
+        except Exception as exc:
+            QMessageBox.critical(self, "错误", f"无法加载训练监控面板: {exc}")
+            return
+        old = getattr(self, "_status_monitor", None)
+        if old is not None:
+            try:
+                old.close()
+            except Exception:
+                pass
+        win = MonitorWindow(project_dir=PROJECT_DIR)
+        win.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        win.destroyed.connect(lambda *_: setattr(self, "_status_monitor", None))
+        self._status_monitor = win
+        win.show()
 
 
 # ===========================================================================
